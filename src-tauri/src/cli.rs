@@ -6,7 +6,7 @@
 //!   - 窗口隐藏、不进任务栏、单独 WebView2 数据目录（可与编辑器/其他 CLI 并行）；
 //!   - 参数在启动 Tauri 前解析完：帮助/版本/用法错误/Flow文件错误直接退出（不建 WebView2）；
 //!   - 隐藏窗口里的 `CliRunner` 跑完Flow/校验后通过 `cli_finished` 回传结果与退出码；
-//!   - 日志经 `cli_log` 由 Rust 打到标准输出（`--json` 时改到标准错误），最终退出码 0/1。
+//!   - 日志经 `cli_log` 由 Rust 打到标准输出（`--json` 时改到标准错误），最终退出码 0/1/2/3/130。
 
 use crate::cli_args::{
     self, Command, ExportFlowArgs, ExportRobotArgs, GroupArgs, NewFlowArgs, Parsed, RunArgs, ShowFlowArgs,
@@ -83,10 +83,102 @@ mod win {
         pub fn SetConsoleOutputCP(wcodepageid: u32) -> i32;
         pub fn GetConsoleMode(hconsolehandle: *mut c_void, lpmode: *mut u32) -> i32;
         pub fn SetConsoleMode(hconsolehandle: *mut c_void, dwmode: u32) -> i32;
+        pub fn ReadConsoleW(
+            hconsoleinput: *mut c_void,
+            lpbuffer: *mut u16,
+            nnumberofcharstoread: u32,
+            lpnumberofcharsread: *mut u32,
+            pinputcontrol: *mut c_void,
+        ) -> i32;
+        pub fn CreateProcessW(
+            lpapplicationname: *const u16,
+            lpcommandline: *mut u16,
+            lpprocessattributes: *mut c_void,
+            lpthreadattributes: *mut c_void,
+            binherithandles: i32,
+            dwcreationflags: u32,
+            lpenvironment: *mut c_void,
+            lpcurrentdirectory: *const u16,
+            lpstartupinfo: *mut StartupInfoW,
+            lpprocessinformation: *mut ProcessInformation,
+        ) -> i32;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    #[repr(C)]
+    pub struct StartupInfoW {
+        pub cb: u32,
+        pub lp_reserved: *mut u16,
+        pub lp_desktop: *mut u16,
+        pub lp_title: *mut u16,
+        pub dw_x: u32,
+        pub dw_y: u32,
+        pub dw_x_size: u32,
+        pub dw_y_size: u32,
+        pub dw_x_count_chars: u32,
+        pub dw_y_count_chars: u32,
+        pub dw_fill_attribute: u32,
+        pub dw_flags: u32,
+        pub w_show_window: u16,
+        pub cb_reserved2: u16,
+        pub lp_reserved2: *mut u8,
+        pub h_std_input: *mut c_void,
+        pub h_std_output: *mut c_void,
+        pub h_std_error: *mut c_void,
+    }
+
+    #[repr(C)]
+    pub struct ProcessInformation {
+        pub h_process: *mut c_void,
+        pub h_thread: *mut c_void,
+        pub dw_process_id: u32,
+        pub dw_thread_id: u32,
     }
 
     pub fn handle_valid(h: *mut c_void) -> bool {
         !h.is_null() && h as isize != -1 && unsafe { GetFileType(h) } != 0
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// 以 bInheritHandles=FALSE 启动常驻 GUI 子进程（语音助手）：不继承任何管道/句柄，
+    /// 因此 dicta 包装器的 stdout/stderr 管道写端不会被它占住，命令立即返回。
+    pub fn spawn_detached(exe: &std::path::Path, cwd: &std::path::Path) -> Result<u32, String> {
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        let app_wide = to_wide(&exe.to_string_lossy());
+        let cmd_wide = to_wide(&format!("\"{}\" --ui", exe.to_string_lossy()));
+        let cwd_wide = to_wide(&cwd.to_string_lossy());
+        let mut cmd = cmd_wide;
+        unsafe {
+            let mut si: StartupInfoW = std::mem::zeroed();
+            si.cb = std::mem::size_of::<StartupInfoW>() as u32;
+            let mut pi: ProcessInformation = std::mem::zeroed();
+            let ok = CreateProcessW(
+                app_wide.as_ptr(),
+                cmd.as_mut_ptr(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+                DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP,
+                std::ptr::null_mut(),
+                cwd_wide.as_ptr(),
+                &mut si,
+                &mut pi,
+            );
+            if ok == 0 {
+                return Err(format!("Failed to launch voice assistant: {}", std::io::Error::last_os_error()));
+            }
+            if !pi.h_thread.is_null() {
+                CloseHandle(pi.h_thread);
+            }
+            if !pi.h_process.is_null() {
+                CloseHandle(pi.h_process);
+            }
+            Ok(pi.dw_process_id)
+        }
     }
 }
 
@@ -153,6 +245,78 @@ fn err_line(line: &str) {
     write_stream(true, &format!("{line}\n"));
 }
 
+/// 参数里是否要求 `--json` / `--输出结果 json`（解析失败前用于决定错误输出格式）。
+fn json_requested(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--json" {
+            return true;
+        }
+        if arg == "--输出结果" {
+            if let Some(v) = args.get(i + 1) {
+                if v.trim().eq_ignore_ascii_case("json") {
+                    return true;
+                }
+            }
+            i += 1;
+        } else if let Some(v) = arg.strip_prefix("--输出结果=") {
+            if v.trim().eq_ignore_ascii_case("json") {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// 根据首个命令猜测 `--json` 错误信封形状（run / validate 与其它命令字段不同）。
+fn action_hint(args: &[String]) -> Option<Action> {
+    let first = args.first()?.to_lowercase();
+    match first.as_str() {
+        "run" | "运行" => Some(Action::Run),
+        "validate" | "校验" | "流程校验" => Some(Action::Validate),
+        _ => Some(Action::Group),
+    }
+}
+
+/// 早期失败（启动 Tauri / 运行前）也要输出一行 JSON 信封，保证 `--json` 的 stdout 契约完整。
+fn emit_early_error(json: bool, action: Option<Action>, msg: &str) {
+    if !json {
+        err_line(&format!("Error: {msg}"));
+        return;
+    }
+    let payload = match action {
+        Some(Action::Run) => serde_json::json!({
+            "ok": false,
+            "error": msg,
+            "outcome": "failed",
+            "failedSteps": [],
+            "variables": {},
+            "durationMs": 0,
+        }),
+        Some(Action::Validate) => serde_json::json!({
+            "ok": false,
+            "error": msg,
+            "errors": [msg],
+            "warnings": [],
+            "durationMs": 0,
+        }),
+        _ => serde_json::json!({
+            "ok": false,
+            "error": msg,
+            "result": serde_json::Value::Null,
+            "durationMs": 0,
+        }),
+    };
+    out_line(&payload.to_string());
+}
+
+fn fail_early(json: bool, action: Option<Action>, msg: &str, code: i32) -> ! {
+    emit_early_error(json, action, msg);
+    std::process::exit(code);
+}
+
 fn log_file_line(line: &str) {
     if let Ok(mut guard) = LOG_FILE.lock() {
         if let Some(f) = guard.as_mut() {
@@ -182,6 +346,8 @@ fn program_name() -> String {
 /// 返回是否以 CLI 模式启动 Tauri。
 pub fn prepare() -> bool {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let json_hint = json_requested(&args);
+    let action_hint_value = action_hint(&args);
     match cli_args::parse(&args) {
         Parsed::Editor | Parsed::Robot => false,
         Parsed::Help => {
@@ -203,9 +369,13 @@ pub fn prepare() -> bool {
         }
         Parsed::Usage(msg) => {
             init_console();
-            let prog = program_name();
-            err_line(&format!("Error: {msg}"));
-            err_line(&format!("Run '{prog} help' for usage."));
+            if json_hint {
+                emit_early_error(true, action_hint_value, &msg);
+            } else {
+                let prog = program_name();
+                err_line(&format!("Error: {msg}"));
+                err_line(&format!("Run '{prog} help' for usage."));
+            }
             std::process::exit(2);
         }
         Parsed::Command(Command::ExportRobot(export)) => {
@@ -214,28 +384,24 @@ pub fn prepare() -> bool {
         }
         Parsed::Command(Command::Run(run)) => {
             init_console();
+            let json = run.json;
             match build_run_state(run) {
                 Ok(state) => {
                     let _ = STATE.set(state);
                     true
                 }
-                Err(msg) => {
-                    err_line(&format!("Error: {msg}"));
-                    std::process::exit(2);
-                }
+                Err(msg) => fail_early(json, Some(Action::Run), &msg, 2),
             }
         }
         Parsed::Command(Command::Validate(validate)) => {
             init_console();
+            let json = validate.json;
             match build_validate_state(validate) {
                 Ok(state) => {
                     let _ = STATE.set(state);
                     true
                 }
-                Err(msg) => {
-                    err_line(&format!("Error: {msg}"));
-                    std::process::exit(2);
-                }
+                Err(msg) => fail_early(json, Some(Action::Validate), &msg, 2),
             }
         }
         Parsed::Command(Command::NewFlow(args)) => {
@@ -256,15 +422,13 @@ pub fn prepare() -> bool {
         }
         Parsed::Command(Command::Group(args)) => {
             init_console();
+            let json = args.json;
             match build_group_state(args) {
                 Ok(state) => {
                     let _ = STATE.set(state);
                     true
                 }
-                Err(msg) => {
-                    err_line(&format!("Error: {msg}"));
-                    std::process::exit(2);
-                }
+                Err(msg) => fail_early(json, Some(Action::Group), &msg, 2),
             }
         }
     }
@@ -444,12 +608,10 @@ fn build_group_state(args: GroupArgs) -> Result<CliState, String> {
 
 fn run_export_robot(args: ExportRobotArgs) -> ! {
     let started = Instant::now();
+    let json = args.json;
     let loaded = match load_flow(&args.flow) {
         Ok(l) => l,
-        Err(msg) => {
-            err_line(&format!("Error: {msg}"));
-            std::process::exit(2);
-        }
+        Err(msg) => fail_early(json, None, &msg, 2),
     };
     let parent = match args.out.as_deref() {
         Some(out) => {
@@ -466,7 +628,7 @@ fn run_export_robot(args: ExportRobotArgs) -> ! {
     let name = args.name.clone().unwrap_or_else(|| loaded.title.clone());
     match crate::export_robot_to(&name, &loaded.workflow, Some(&parent_text)) {
         Ok(res) => {
-            if args.json {
+            if json {
                 let result = serde_json::to_value(&res).unwrap_or_else(|_| serde_json::json!({}));
                 print_result_envelope(result, started);
             } else {
@@ -476,10 +638,7 @@ fn run_export_robot(args: ExportRobotArgs) -> ! {
             }
             std::process::exit(0);
         }
-        Err(msg) => {
-            err_line(&format!("Error: {msg}"));
-            std::process::exit(1);
-        }
+        Err(msg) => fail_early(json, None, &msg, 1),
     }
 }
 
@@ -573,17 +732,27 @@ fn safe_file_stem(name: &str) -> String {
 
 fn run_new_flow(args: NewFlowArgs) -> ! {
     let started = Instant::now();
+    let json = args.json;
+    let force = args.force;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let abs = caller_path(&cwd, &args.file);
-    if abs.exists() && !args.force {
-        err_line(&format!("Error: Target already exists: {} (use --force to overwrite)", display_path(&abs)));
-        std::process::exit(1);
+    if abs.exists() && !force {
+        fail_early(
+            json,
+            None,
+            &format!("Target already exists: {} (use --force to overwrite)", display_path(&abs)),
+            1,
+        );
     }
     if let Some(parent) = abs.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = fs::create_dir_all(parent) {
-                err_line(&format!("Error: Failed to create directory ({}): {e}", display_path(parent)));
-                std::process::exit(1);
+                fail_early(
+                    json,
+                    None,
+                    &format!("Failed to create directory ({}): {e}", display_path(parent)),
+                    1,
+                );
             }
         }
     }
@@ -607,17 +776,18 @@ fn run_new_flow(args: NewFlowArgs) -> ! {
     });
     let text = match serde_json::to_string_pretty(&flow) {
         Ok(t) => t,
-        Err(e) => {
-            err_line(&format!("Error: Failed to serialize flow: {e}"));
-            std::process::exit(1);
-        }
+        Err(e) => fail_early(json, None, &format!("Failed to serialize flow: {e}"), 1),
     };
     if let Err(e) = fs::write(&abs, format!("{text}\n")) {
-        err_line(&format!("Error: Failed to write flow file ({}): {e}", display_path(&abs)));
-        std::process::exit(1);
+        fail_early(
+            json,
+            None,
+            &format!("Failed to write flow file ({}): {e}", display_path(&abs)),
+            1,
+        );
     }
     let out_path = display_path(&abs);
-    if args.json {
+    if json {
         print_result_envelope(serde_json::json!({"file": out_path, "name": name}), started);
     } else {
         out_line(&format!("Created flow: {out_path} (name: {name})"));
@@ -627,12 +797,10 @@ fn run_new_flow(args: NewFlowArgs) -> ! {
 
 fn run_show_flow(args: ShowFlowArgs) -> ! {
     let started = Instant::now();
+    let json = args.json;
     let loaded = match load_flow(&args.flow) {
         Ok(l) => l,
-        Err(msg) => {
-            err_line(&format!("Error: {msg}"));
-            std::process::exit(2);
-        }
+        Err(msg) => fail_early(json, None, &msg, 2),
     };
     let wf = &loaded.workflow;
     let nodes = wf.get("nodes").and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -663,7 +831,7 @@ fn run_show_flow(args: ShowFlowArgs) -> ! {
         "variables": variables,
         "elements": elements,
     });
-    if args.json {
+    if json {
         print_result_envelope(result, started);
         std::process::exit(0);
     }
@@ -714,18 +882,15 @@ fn run_show_flow(args: ShowFlowArgs) -> ! {
 
 fn run_export_flow(args: ExportFlowArgs) -> ! {
     let started = Instant::now();
+    let json = args.json;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let loaded = match load_flow(&args.flow) {
         Ok(l) => l,
-        Err(msg) => {
-            err_line(&format!("Error: {msg}"));
-            std::process::exit(2);
-        }
+        Err(msg) => fail_early(json, None, &msg, 2),
     };
     let mut wf = loaded.workflow;
     let Some(obj) = wf.as_object_mut() else {
-        err_line("Error: Invalid flow file: not a JSON object");
-        std::process::exit(2);
+        fail_early(json, None, "Invalid flow file: not a JSON object", 2);
     };
     if let Some(name) = &args.name {
         obj.insert("name".to_string(), serde_json::Value::String(name.clone()));
@@ -769,24 +934,29 @@ fn run_export_flow(args: ExportFlowArgs) -> ! {
     if let Some(parent) = out_path.parent() {
         if !parent.as_os_str().is_empty() {
             if let Err(e) = fs::create_dir_all(parent) {
-                err_line(&format!("Error: Failed to create output directory ({}): {e}", display_path(parent)));
-                std::process::exit(1);
+                fail_early(
+                    json,
+                    None,
+                    &format!("Failed to create output directory ({}): {e}", display_path(parent)),
+                    1,
+                );
             }
         }
     }
     let text = match serde_json::to_string_pretty(&wf) {
         Ok(t) => t,
-        Err(e) => {
-            err_line(&format!("Error: Failed to serialize flow: {e}"));
-            std::process::exit(1);
-        }
+        Err(e) => fail_early(json, None, &format!("Failed to serialize flow: {e}"), 1),
     };
     if let Err(e) = fs::write(&out_path, format!("{text}\n")) {
-        err_line(&format!("Error: Failed to write flow file ({}): {e}", display_path(&out_path)));
-        std::process::exit(1);
+        fail_early(
+            json,
+            None,
+            &format!("Failed to write flow file ({}): {e}", display_path(&out_path)),
+            1,
+        );
     }
     let out_text = display_path(&out_path);
-    if args.json {
+    if json {
         print_result_envelope(
             serde_json::json!({
                 "outPath": out_text, "name": name,
@@ -802,37 +972,50 @@ fn run_export_flow(args: ExportFlowArgs) -> ! {
 
 fn run_voice(args: VoiceArgs) -> ! {
     let started = Instant::now();
+    let json = args.json;
     let exe = match std::env::current_exe() {
         Ok(p) => p,
-        Err(e) => {
-            err_line(&format!("Error: Failed to get the current executable path: {e}"));
-            std::process::exit(1);
-        }
+        Err(e) => fail_early(json, None, &format!("Failed to get the current executable path: {e}"), 1),
     };
     let exe_dir = exe.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
     let voice = exe_dir.join("voice-assistant").join("DictaScript 语音助手.exe");
     if !voice.is_file() {
-        err_line(&format!(
-            "Error: Bundled voice assistant not found ({}). Use a complete release/install, or run the voice assistant manually in development.",
-            display_path(&voice)
-        ));
-        std::process::exit(1);
+        fail_early(
+            json,
+            None,
+            &format!(
+                "Bundled voice assistant not found ({}). Use a complete release/install, or run the voice assistant manually in development.",
+                display_path(&voice)
+            ),
+            1,
+        );
     }
-    match std::process::Command::new(&voice).arg("--ui").current_dir(&exe_dir).spawn() {
-        Ok(child) => {
-            let pid = child.id();
+    // 语音助手是常驻窗口：Windows 上用 bInheritHandles=FALSE 分离启动，
+    // 不继承 dicta.exe 的 stdout/stderr 管道写端（否则管道捕获/包装器等 EOF 会卡住）；
+    // 其它平台标准流全部置空。
+    #[cfg(windows)]
+    let spawn_result: Result<u32, String> = win::spawn_detached(&voice, &exe_dir);
+    #[cfg(not(windows))]
+    let spawn_result: Result<u32, String> = std::process::Command::new(&voice)
+        .arg("--ui")
+        .current_dir(&exe_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|child| child.id())
+        .map_err(|e| format!("Failed to launch voice assistant: {e}"));
+    match spawn_result {
+        Ok(pid) => {
             let path = display_path(&voice);
-            if args.json {
+            if json {
                 print_result_envelope(serde_json::json!({"pid": pid, "path": path}), started);
             } else {
                 out_line(&format!("Voice assistant launch requested (PID {pid}): {path}"));
             }
             std::process::exit(0);
         }
-        Err(e) => {
-            err_line(&format!("Error: Failed to launch voice assistant: {e}"));
-            std::process::exit(1);
-        }
+        Err(e) => fail_early(json, None, &e, 1),
     }
 }
 
@@ -901,9 +1084,15 @@ pub struct CliFinishedOpts {
     pub errors: Option<Vec<String>>,
     #[serde(default)]
     pub warnings: Option<Vec<String>>,
-    /// 命令组用法错误传 2；不传则按成功/失败给 0/1
+    /// 命令组用法错误传 2；partial 传 3；用户停止传 130；不传则按成功/失败给 0/1
     #[serde(default)]
     pub exit_code: Option<i32>,
+    /// run 结果终态：success / partial / failed / cancelled
+    #[serde(default)]
+    pub outcome: Option<String>,
+    /// partial 时的失败步骤摘要
+    #[serde(default)]
+    pub failed_steps: Option<Vec<serde_json::Value>>,
 }
 
 #[tauri::command]
@@ -999,9 +1188,50 @@ fn set_stdin_echo(enabled: bool) -> bool {
     unsafe { win::SetConsoleMode(h, next) != 0 }
 }
 
+#[cfg(windows)]
+fn read_console_line_wide() -> Result<String, String> {
+    const CHUNK: usize = 4096;
+    let h = unsafe { win::GetStdHandle(win::STD_INPUT_HANDLE) };
+    let mut utf16: Vec<u16> = Vec::new();
+    loop {
+        let mut buf = vec![0u16; CHUNK];
+        let mut read: u32 = 0;
+        let ok = unsafe {
+            win::ReadConsoleW(
+                h,
+                buf.as_mut_ptr(),
+                CHUNK as u32,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!("Failed to read terminal input: {}", std::io::Error::last_os_error()));
+        }
+        if read == 0 {
+            break;
+        }
+        let slice = &buf[..read as usize];
+        utf16.extend_from_slice(slice);
+        if slice.iter().any(|c| *c == b'\n' as u16 || *c == b'\r' as u16) {
+            break;
+        }
+    }
+    let text = String::from_utf16_lossy(&utf16);
+    Ok(text.trim_end_matches(['\r', '\n']).to_string())
+}
+
 fn prompt_blocking(opts: CliPromptOpts, json_mode: bool) -> Result<String, String> {
     if !opts.prompt.is_empty() {
         write_stream(json_mode, &opts.prompt);
+    }
+    #[cfg(windows)]
+    {
+        // 直接从 cmd/PowerShell 启动的 GUI 子系统进程可能没有 stdin 句柄：先尝试附加父控制台，再判断是否真实控制台
+        let h = unsafe { win::GetStdHandle(win::STD_INPUT_HANDLE) };
+        if !win::handle_valid(h) {
+            unsafe { win::AttachConsole(win::ATTACH_PARENT_PROCESS) };
+        }
     }
     #[cfg(windows)]
     let console_in = stdin_is_console();
@@ -1010,22 +1240,35 @@ fn prompt_blocking(opts: CliPromptOpts, json_mode: bool) -> Result<String, Strin
 
     #[cfg(windows)]
     let mut echo_off = false;
+    #[cfg(not(windows))]
+    let echo_off = false;
     #[cfg(windows)]
     if opts.secret && console_in {
         echo_off = set_stdin_echo(false);
     }
 
+    // 真实 Windows 控制台用 ReadConsoleW 读 UTF-16：不受 CP936/CP65001 输入代码页影响，中文输入不会变成非法 UTF-8。
+    // 管道/重定向仍按 UTF-8 文本行读取（stdin 的 read_line）。
     #[cfg(windows)]
-    {
-        // 直接从 cmd/PowerShell 启动的 GUI 子系统进程可能没有 stdin 句柄：尝试附加父控制台
-        let h = unsafe { win::GetStdHandle(win::STD_INPUT_HANDLE) };
-        if !win::handle_valid(h) {
-            unsafe { win::AttachConsole(win::ATTACH_PARENT_PROCESS) };
+    let read_res: Result<String, String> = if console_in {
+        read_console_line_wide()
+    } else {
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => Err("Input ended (no more stdin data)".to_string()),
+            Ok(_) => Ok(line.trim_end_matches(['\r', '\n']).to_string()),
+            Err(e) => Err(format!("Failed to read terminal input: {e}")),
         }
-    }
-
-    let mut line = String::new();
-    let read_res = std::io::stdin().read_line(&mut line);
+    };
+    #[cfg(not(windows))]
+    let read_res: Result<String, String> = {
+        let mut line = String::new();
+        match std::io::stdin().read_line(&mut line) {
+            Ok(0) => Err("Input ended (no more stdin data)".to_string()),
+            Ok(_) => Ok(line.trim_end_matches(['\r', '\n']).to_string()),
+            Err(e) => Err(format!("Failed to read terminal input: {e}")),
+        }
+    };
 
     #[cfg(windows)]
     if echo_off {
@@ -1036,11 +1279,7 @@ fn prompt_blocking(opts: CliPromptOpts, json_mode: bool) -> Result<String, Strin
     if !input_echoed {
         write_stream(json_mode, "\n");
     }
-    match read_res {
-        Ok(0) => Err("Input ended (no more stdin data)".to_string()),
-        Ok(_) => Ok(line.trim_end_matches(['\r', '\n']).to_string()),
-        Err(e) => Err(format!("Failed to read terminal input: {e}")),
-    }
+    read_res
 }
 
 #[tauri::command]
@@ -1048,9 +1287,20 @@ pub fn cli_finished(app: AppHandle, opts: CliFinishedOpts) {
     let variables = opts.variables.unwrap_or_else(|| serde_json::json!({}));
     let errors = opts.errors.unwrap_or_default();
     let warnings = opts.warnings.unwrap_or_default();
-    finish(app, opts.success, &opts.message, variables, errors, warnings, opts.exit_code);
+    finish(
+        app,
+        opts.success,
+        &opts.message,
+        variables,
+        errors,
+        warnings,
+        opts.exit_code,
+        opts.outcome,
+        opts.failed_steps.unwrap_or_default(),
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish(
     app: AppHandle,
     success: bool,
@@ -1059,6 +1309,8 @@ fn finish(
     errors: Vec<String>,
     warnings: Vec<String>,
     exit_code: Option<i32>,
+    outcome: Option<String>,
+    failed_steps: Vec<serde_json::Value>,
 ) {
     let Some(state) = STATE.get() else {
         return;
@@ -1074,12 +1326,28 @@ fn finish(
             serde_json::Value::String(message.to_string())
         };
         let payload = match state.action {
-            Action::Run => serde_json::json!({
-                "ok": success,
-                "error": error_json,
-                "variables": variables,
-                "durationMs": duration_ms,
-            }),
+            Action::Run => {
+                let out = outcome
+                    .clone()
+                    .filter(|o| matches!(o.as_str(), "success" | "partial" | "failed" | "cancelled"))
+                    .unwrap_or_else(|| {
+                        if success {
+                            "success".to_string()
+                        } else if exit_code == Some(130) {
+                            "cancelled".to_string()
+                        } else {
+                            "failed".to_string()
+                        }
+                    });
+                serde_json::json!({
+                    "ok": success,
+                    "error": error_json,
+                    "outcome": out,
+                    "failedSteps": failed_steps,
+                    "variables": variables,
+                    "durationMs": duration_ms,
+                })
+            }
             Action::Validate => serde_json::json!({
                 "ok": success,
                 "error": error_json,
@@ -1150,6 +1418,8 @@ pub fn on_setup(app: AppHandle) {
                 let payload = serde_json::json!({
                     "ok": false,
                     "error": msg,
+                    "outcome": "failed",
+                    "failedSteps": [],
                     "variables": {},
                     "durationMs": duration_ms,
                 });
@@ -1261,6 +1531,18 @@ mod tests {
         assert_eq!(map.get("count").map(String::as_str), Some("number"));
         assert_eq!(map.get("noType").map(String::as_str), Some("string"));
         assert!(declared_variables(&serde_json::json!({})).is_empty());
+    }
+
+    #[test]
+    fn json_requested_handles_aliases() {
+        let s = |items: &[&str]| items.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert!(json_requested(&s(&["run", "a.json", "--json"])));
+        assert!(json_requested(&s(&["定时", "--输出结果", "json"])));
+        assert!(json_requested(&s(&["x", "--输出结果=json"])));
+        assert!(!json_requested(&s(&["run", "a.json"])));
+        assert!(matches!(action_hint(&s(&["run", "a.json"])), Some(Action::Run)));
+        assert!(matches!(action_hint(&s(&["validate", "a.json"])), Some(Action::Validate)));
+        assert!(matches!(action_hint(&s(&["schedule", "list"])), Some(Action::Group)));
     }
 
 }

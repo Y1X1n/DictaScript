@@ -8,7 +8,8 @@
  *  - Tauri 的 [lib] 只能 crate-type = ["rlib"]（GNU ld 链接 cdylib 会报 export ordinal too large）；
  *  - release 模式要先 `tauri-runtime build` 用 Nuitka 生成加固的 Python 运行时（src-python/dist/runtime）。
  *  - macOS / Linux：使用 PATH 上的 cargo/rustc，以及 src-python/.venv/bin/python（debug）；
- *  - macOS release：产物是自包含、ad-hoc 签名的 release-tauri/DictaScript.app（见 scripts/lib/macos-bundle.mjs）。
+ *  - macOS release：产物是自包含、ad-hoc 签名的 release-tauri/DictaScript.app（见 scripts/lib/macos-bundle.mjs）；
+ *  - Windows 终端 CLI 启动器 dicta.exe 只在 Windows 构建中收集。
  *
  * 用法：
  *   node scripts/tauri-build.mjs            # debug 构建（Python 以 venv 脚本运行，改后端立即生效）
@@ -241,14 +242,19 @@ fs.copyFileSync(builtExe, outExe);
 try { fs.chmodSync(outExe, 0o755); } catch {}
 console.log(`\n[tauri-build] ✅ 壳产物：${outExe}（${(fs.statSync(outExe).size / 1024 / 1024).toFixed(1)} MB）`);
 
-// 终端 CLI 启动器（dicta.exe / dicta）：主 exe 是 GUI 子系统程序，直接从 PowerShell/cmd 调用时提示符会先返回；
+// 终端 CLI 启动器（dicta.exe）：主 exe 是 GUI 子系统程序，直接从 PowerShell/cmd 调用时提示符会先返回；
 // 启动器是控制台子系统程序，拉起主 exe 的命令并等待结束、转发输出与退出码。
-const cliName = isWin ? 'dicta.exe' : 'dicta';
-const builtCli = path.join(targetDir, profile, cliName);
-if (!fs.existsSync(builtCli)) fail(`构建结束但找不到 CLI 启动器：${builtCli}`);
-const outCli = path.join(outDir, release ? cliName : (isWin ? 'dicta-debug.exe' : 'dicta-debug'));
-fs.copyFileSync(builtCli, outCli);
-console.log(`[tauri-build] ✅ CLI 启动器：${outCli}（${(fs.statSync(outCli).size / 1024).toFixed(0)} KB）`);
+// CLI 启动器目前仅随 Windows 构建收集；macOS/Linux 仍可直接调用 DictaScript 可执行文件，不产出 dicta。
+if (isWin) {
+  const cliName = release ? 'dicta.exe' : 'dicta-debug.exe';
+  const builtCli = path.join(targetDir, profile, 'dicta.exe');
+  if (!fs.existsSync(builtCli)) fail(`构建结束但找不到 CLI 启动器：${builtCli}`);
+  const outCli = path.join(outDir, cliName);
+  fs.copyFileSync(builtCli, outCli);
+  console.log(`[tauri-build] ✅ CLI 启动器：${outCli}（${(fs.statSync(outCli).size / 1024).toFixed(0)} KB）`);
+} else {
+  console.log('[tauri-build] 跳过 CLI 启动器收集（dicta 启动器目前仅支持 Windows 构建）');
+}
 
 // Rust GNU 工具链下 webview2-com 以动态库方式加载 WebView2Loader.dll（MSVC 才是静态链接）；
 // cargo 会把该 DLL 放到 target/<profile>/，收集产物时必须一起带走，否则 release exe 启动会报

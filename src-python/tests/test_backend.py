@@ -945,6 +945,13 @@ class PythonOpsTests(unittest.TestCase):
         self.assertTrue(d.endswith("python-modules"))
         self.assertEqual(pyops.pip_install({"packages": [], "requirements": os.path.join(self.tmp, "no-req.txt")})["success"], False)
 
+    def test_05_pip_list_empty_env_is_success(self):
+        with mock.patch.object(pyops, "_interp", return_value={"ok": True, "exePath": "python", "prefixArgs": []}), \
+             mock.patch.object(pyops, "_run_process", return_value={"exitCode": 0, "stdout": "", "stderr": "", "durationMs": 1}):
+            listed = pyops.pip_list({})
+        self.assertTrue(listed["ok"], listed)
+        self.assertEqual(listed["packages"], [])
+
 
 class NotifyFlowTests(unittest.TestCase):
     def test_error_screenshot(self):

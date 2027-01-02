@@ -673,7 +673,15 @@ export function installTauriBridge(): void {
         cliQueue(() => native('cli_print', { opts: { text: String(text ?? '') } })).catch(() => {}),
       log: (level: string, message: string) =>
         cliQueue(() => native('cli_log', { opts: { level: String(level ?? 'info'), message: String(message ?? '') } })).catch(() => {}),
-      finished: (success: boolean, message?: string, variables?: Record<string, any> | null, errors?: string[] | null, warnings?: string[] | null, exitCode?: number | null) =>
+      finished: (
+        success: boolean,
+        message?: string,
+        variables?: Record<string, any> | null,
+        errors?: string[] | null,
+        warnings?: string[] | null,
+        exitCode?: number | null,
+        details?: { outcome?: string; failedSteps?: any[] } | null,
+      ) =>
         cliQueue(() => native('cli_finished', {
           opts: {
             success: !!success,
@@ -682,6 +690,8 @@ export function installTauriBridge(): void {
             errors: errors ?? null,
             warnings: warnings ?? null,
             exitCode: exitCode ?? null,
+            outcome: details?.outcome ?? null,
+            failedSteps: details?.failedSteps ?? [],
           },
         })).catch(() => {}),
     },

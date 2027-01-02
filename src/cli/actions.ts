@@ -6,14 +6,17 @@
  * 中文子命令与选项为主，英文别名同样可用。
  */
 import { allActivities, categories, getActivityByType, isNextAvailableActivity } from '../activities';
-import type { ActivityDefinition } from '../types';
+import type { ActivityDefinition, FailedStep, RunSummary } from '../types';
 import { WorkflowEngine } from '../engines/execution-engine';
 import { generateWorkflowFromDesktopSteps, type DesktopRecordedStep } from '../engines/desktop-recorder';
 import { normalizeAiFlow } from '../utils/ai-flow';
-import { parsePackageSpecs, resolveMirrorUrl } from '../engines/executors/python-executor';
-import { anchorBefore, buildFlowTree, freeSpotNear, insertStep, locateStep, makeEdge, removeStep } from '../utils/flow-tree';
+import { parsePackageSpecs, resolveMirrorUrl, PYTHON_MIRRORS } from '../engines/executors/python-executor';
+import {
+  anchorBefore, buildFlowTree, freeSpotNear, insertStep, isProtectedStartNode, locateStep, makeEdge, outletsOf, removeStep,
+} from '../utils/flow-tree';
 import { layoutFlow } from '../utils/flow-layout';
 import { createNodeFromActivity } from '../utils/node-factory';
+import { runSummaryMessage } from '../utils/run-summary';
 import type { CliApi, CliFlowInfo } from './runner';
 
 type FlagAliases = Record<string, string[]>;
@@ -86,12 +89,15 @@ function parseTokens(rest: string[], valueAliases: FlagAliases = {}, boolAliases
   };
 }
 
-function resolvePath(cwd: string, p: string): string {
+/** 按调用者工作目录解析相对路径；保留 Windows 盘符/UNC 与 POSIX 绝对路径，分隔符跟随 cwd 风格 */
+export function resolvePath(cwd: string, p: string): string {
   const text = String(p ?? '').trim();
   if (!text) return text;
   if (/^[a-zA-Z]:[\\/]/.test(text) || text.startsWith('\\\\') || text.startsWith('/')) return text;
   const base = String(cwd || '').replace(/[\\/]+$/, '');
-  return base ? `${base}\\${text}` : text;
+  if (!base) return text;
+  const winStyle = /^[a-zA-Z]:/.test(base) || base.startsWith('\\\\') || (base.includes('\\') && !base.includes('/'));
+  return `${base}${winStyle ? '\\' : '/'}${text}`;
 }
 
 
@@ -128,6 +134,8 @@ export interface ActionOutcome {
   ok?: boolean;
   message?: string;
   result?: any;
+  /** 显式退出码（如 partial=3）；不传由 Rust 按 ok 推导 0/1 */
+  exitCode?: number;
 }
 
 interface ActionCtx {
@@ -193,7 +201,14 @@ export async function runCliAction(api: CliApi, info: CliFlowInfo): Promise<void
         throw new Error(`未知命令：${action}`);
     }
     const ok = res.ok !== false;
-    await api.finished?.(ok, res.message || (ok ? '完成' : '操作失败'), res.result ?? null);
+    await api.finished?.(
+      ok,
+      res.message || (ok ? '完成' : '操作失败'),
+      res.result ?? null,
+      undefined,
+      undefined,
+      res.exitCode ?? null,
+    );
   } catch (err: any) {
     const code = err instanceof CliUsageError ? 2 : undefined;
     await api.finished?.(false, String(err?.message || err), null, undefined, undefined, code);
@@ -331,6 +346,21 @@ function isValidCronExpression(expr: string): boolean {
   return true;
 }
 
+/** 一次性任务的触发时间必须是 Python 调度器 fromisoformat 能解析的 ISO 时间（不接受 2027/01/01 09:00） */
+export function isValidIsoFireAt(text: string): boolean {
+  const m = /^(\d{4})-(\d{2})-(\d{2})(?:[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(String(text || '').trim());
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4] ?? 0);
+  const minute = Number(m[5] ?? 0);
+  const second = Number(m[6] ?? 0);
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) return false;
+  const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return day <= daysInMonth;
+}
+
 function describeSchedule(t: any): string {
   switch (t.type) {
     case 'daily': return `每天 ${t.time || '09:00'}`;
@@ -411,8 +441,8 @@ function schedulePayload(p: ParsedTokens, cwd: string, requireCore: boolean): Re
   const fireAt = p.last('fireAt');
   if (fireAt !== undefined) {
     const text = String(fireAt).trim();
-    if (!text || Number.isNaN(Date.parse(text))) {
-      throw new CliUsageError(`--触发时间 需要可识别的时间（如 2027-01-01 09:00 或 ISO 时间），收到：${fireAt}`);
+    if (!text || !isValidIsoFireAt(text)) {
+      throw new CliUsageError(`--触发时间 需要 ISO 时间（如 2027-01-01T09:00 或 2027-01-01 09:00），收到：${fireAt}`);
     }
     payload.fireAt = text;
   }
@@ -473,7 +503,7 @@ async function runSchedule(rest: string[], ctx: ActionCtx): Promise<ActionOutcom
     await ctx.out(JSON.stringify(st, null, 2));
     return { ok: true, message: '定时任务状态', result: st };
   }
-  if (['新建', 'create', 'add'].includes(sub)) {
+  if (['新建', 'create', 'add', 'new'].includes(sub)) {
     const payload = schedulePayload(p, ctx.cwd, true);
     payload.type ||= 'daily';
     // 与 GUI 新建任务弹窗的默认值保持一致
@@ -530,70 +560,168 @@ async function runSchedule(rest: string[], ctx: ActionCtx): Promise<ActionOutcom
     const task = tasks.find((t) => String(t.id) === id);
     if (!task) throw new CliUsageError(`任务不存在：${id}`);
     const retryTimes = Math.max(0, Number(task.retryTimes) || 0);
+    const wasEnabled = task.enabled !== false;
     let attempt = 1;
-    let last: any = null;
-    for (;;) {
-      const r = await sched.runNow(id, attempt);
-      if (!r?.success) throw new Error(r?.message || '触发失败');
-      const runId = String(r.runId || '');
-      const total = Number(r.totalAttempts) || retryTimes + 1;
-      if (!runId) throw new Error('调度器没有返回运行会话 ID');
-      const src = await sched.runSource(runId);
-      if (!src) throw new Error('读取运行会话失败');
-      await ctx.out(`运行定时任务「${task.name}」（第 ${attempt}/${total} 次尝试）`);
-      let flow: any;
-      try {
-        flow = JSON.parse(String(src.workflowJson || ''));
-      } catch (e: any) {
-        const msg = `流程文件解析失败: ${e?.message || e}`;
-        await Promise.resolve(sched.runLog(runId, `[error] ${msg}`)).catch(() => undefined);
-        await sched.runFinished(runId, false, msg);
-        last = { runId, ok: false, error: msg, attempt, totalAttempts: total };
-        break;
-      }
-      let error: string | null = null;
-      const pending: Promise<any>[] = [];
-      const recordLog = (level: string, message: string) => {
-        ctx.log(level, message);
-        pending.push(Promise.resolve(sched.runLog(runId, `[${level}] ${message}`)).catch(() => undefined));
-      };
-      try {
-        const engine = new WorkflowEngine();
-        engine.load(flow.nodes || [], flow.edges || [], flow.variables || [], flow.elements || []);
-        await engine.run({ onLog: recordLog });
-      } catch (err: any) {
-        error = String(err?.message || err);
-      }
-      if (pending.length) await Promise.all(pending);
-      const ok = !error;
-      await sched.runFinished(runId, ok, error || '运行成功');
-      last = { runId, ok, error: error || null, attempt, totalAttempts: total };
-      if (ok) break;
-      if (attempt >= total) break;
-      // 连续失败达到阈值被自动停用时不再重试（与 GUI 调度器一致）
-      try {
-        const fresh: any[] = (await sched.list()) || [];
-        const cur = fresh.find((t) => String(t.id) === id);
-        if (cur && cur.enabled === false) {
-          await ctx.out('任务连续失败已自动停用，不再重试');
-          break;
+    let last: {
+      runId: string;
+      ok: boolean;
+      outcome: 'success' | 'partial' | 'failed' | 'cancelled';
+      message: string;
+      error: string | null;
+      failedSteps: FailedStep[];
+      attempt: number;
+      totalAttempts: number;
+    } | null = null;
+    const finishReceipt = async (
+      runId: string,
+      success: boolean,
+      message: string,
+      details?: { outcome?: string; failedSteps?: FailedStep[] },
+    ) => {
+      for (let i = 0; i < 2; i++) {
+        try {
+          const receipt = details
+            ? await sched.runFinished(runId, success, message, details)
+            : await sched.runFinished(runId, success, message);
+          if (receipt && receipt.success === false) {
+            ctx.log('warn', `运行回执被后端拒绝：${receipt.error ?? receipt.message ?? '未知原因'}`);
+          }
+          return;
+        } catch (err: any) {
+          if (i === 0) continue;
+          ctx.log('warn', `运行回执发送失败：${String(err?.message || err)}`);
         }
-      } catch { /* 忽略 */ }
-      const delaySec = Math.max(0, Number(task.retryIntervalSeconds) || 30);
-      await ctx.out(`第 ${attempt} 次失败${error ? `（${error}）` : ''}，${delaySec} 秒后自动重试…`);
+      }
+    };
+    for (;;) {
+      let r: any;
+      try {
+        r = await sched.runNow(id, attempt);
+      } catch (err: any) {
+        r = { success: false, message: String(err?.message || err) };
+      }
+      const total = Number(r?.totalAttempts) || retryTimes + 1;
+      if (!r?.success) {
+        // 首次触发失败（如流程文件缺失）后端已按 attempt 记录失败；与运行失败一样参与重试/自动停用判断
+        const msg = String(r?.message || '触发失败');
+        await ctx.out(`运行定时任务「${task.name}」（第 ${attempt}/${total} 次尝试）失败：${msg}`);
+        last = { runId: '', ok: false, outcome: 'failed', message: msg, error: msg, failedSteps: [], attempt, totalAttempts: total };
+        if (msg.includes('已在运行中') || msg.includes('任务不存在')) break;
+      } else {
+        const runId = String(r.runId || '');
+        if (!runId) {
+          const msg = '调度器没有返回运行会话 ID';
+          await ctx.out(`运行定时任务「${task.name}」（第 ${attempt}/${total} 次尝试）失败：${msg}`);
+          last = { runId: '', ok: false, outcome: 'failed', message: msg, error: msg, failedSteps: [], attempt, totalAttempts: total };
+        } else {
+          let src: any = null;
+          try {
+            src = await sched.runSource(runId);
+          } catch { src = null; }
+          if (!src) {
+            const msg = '读取运行会话失败';
+            await finishReceipt(runId, false, msg);
+            last = { runId, ok: false, outcome: 'failed', message: msg, error: msg, failedSteps: [], attempt, totalAttempts: total };
+          } else {
+            await ctx.out(`运行定时任务「${task.name}」（第 ${attempt}/${total} 次尝试）`);
+            let flow: any = null;
+            let parseError: string | null = null;
+            try {
+              flow = JSON.parse(String(src.workflowJson || ''));
+            } catch (e: any) {
+              parseError = `流程文件解析失败: ${e?.message || e}`;
+            }
+            if (parseError) {
+              await Promise.resolve(sched.runLog(runId, `[error] ${parseError}`)).catch(() => undefined);
+              await finishReceipt(runId, false, parseError);
+              last = { runId, ok: false, outcome: 'failed', message: parseError, error: parseError, failedSteps: [], attempt, totalAttempts: total };
+            } else {
+              let error: string | null = null;
+              let summary: RunSummary | null = null;
+              let engine: WorkflowEngine | null = null;
+              const pending: Promise<any>[] = [];
+              const recordLog = (level: string, message: string) => {
+                ctx.log(level, message);
+                pending.push(Promise.resolve(sched.runLog(runId, `[${level}] ${message}`)).catch(() => undefined));
+              };
+              try {
+                engine = new WorkflowEngine();
+                engine.load(flow.nodes || [], flow.edges || [], flow.variables || [], flow.elements || []);
+                summary = await engine.run({ onLog: recordLog });
+              } catch (err: any) {
+                error = String(err?.message || err);
+              }
+              if (pending.length) await Promise.all(pending);
+              let outcome: 'success' | 'partial' | 'failed' | 'cancelled' = 'failed';
+              let message = '';
+              let failedSteps: FailedStep[] = [];
+              if (error) {
+                outcome = 'failed';
+                message = error;
+              } else if (engine?.wasStopped() || summary?.outcome === 'stopped') {
+                outcome = 'cancelled';
+                message = '用户主动停止';
+              } else if (summary && summary.failedSteps.length > 0) {
+                // 与 GUI SchedulerRunner 对齐：完成但有失败步骤 → partial（按失败参与重试/自动停用）
+                outcome = 'partial';
+                failedSteps = summary.failedSteps;
+                message = runSummaryMessage(summary);
+              } else {
+                outcome = 'success';
+                message = '运行成功';
+              }
+              if (outcome === 'partial') {
+                await finishReceipt(runId, false, message, { outcome: 'partial', failedSteps });
+              } else {
+                await finishReceipt(runId, outcome === 'success', message);
+              }
+              last = {
+                runId, ok: outcome === 'success', outcome, message,
+                error: outcome === 'success' ? null : (error || message),
+                failedSteps, attempt, totalAttempts: total,
+              };
+            }
+          }
+        }
+      }
+      if (last.ok) break;
+      if (attempt >= (last.totalAttempts || retryTimes + 1)) break;
+      // 连续失败达到阈值被自动停用时不再重试（与 GUI 调度器一致）
+      if (wasEnabled) {
+        try {
+          const fresh: any[] = (await sched.list()) || [];
+          const cur = fresh.find((t) => String(t.id) === id);
+          if (cur && cur.enabled === false) {
+            await ctx.out('任务连续失败已自动停用，不再重试');
+            break;
+          }
+        } catch { /* 忽略 */ }
+      }
+      const rawInterval = Number(task.retryIntervalSeconds);
+      const delaySec = Number.isFinite(rawInterval) ? Math.max(0, rawInterval) : 30;
+      await ctx.out(`第 ${attempt} 次失败（${last.message}），${delaySec} 秒后自动重试…`);
       if (delaySec > 0) await new Promise((resolve) => setTimeout(resolve, delaySec * 1000));
       attempt += 1;
     }
+    const finalOk = !!last?.ok;
     const res = {
       taskId: id,
       taskName: task.name,
       runId: last?.runId || '',
-      ok: !!last?.ok,
-      error: last?.error || null,
+      ok: finalOk,
+      outcome: last?.outcome || 'failed',
+      message: last?.message || '',
+      error: last?.error ?? null,
+      failedSteps: last?.failedSteps || [],
       attempt: last?.attempt || 1,
-      totalAttempts: last?.totalAttempts || 1,
+      totalAttempts: last?.totalAttempts || retryTimes + 1,
     };
-    return { ok: !!last?.ok, message: last?.ok ? '运行成功' : (last?.error || '运行失败'), result: res };
+    return {
+      ok: finalOk,
+      message: finalOk ? '运行成功' : (last?.message || '运行失败'),
+      result: res,
+      exitCode: last?.outcome === 'partial' ? 3 : undefined,
+    };
   }
   if (['日志', 'logs'].includes(sub)) {
     const id = String(p.positionals.shift() || '').trim();
@@ -703,19 +831,37 @@ async function runPython(rest: string[], ctx: ActionCtx): Promise<ActionOutcome>
       else await ctx.out(`${pkg.name || pkg.Name || ''}${pkg.version || pkg.Version ? `==${pkg.version || pkg.Version}` : ''}`);
     }
     if (!pkgs.length) await ctx.out(res?.error || '没有已安装的包');
-    return { ok: !!res?.ok, message: res?.ok ? `${pkgs.length} 个包` : (res?.error || '读取包列表失败'), result: res };
+    // 空环境（0 个包）也是正常成功：以 pip 是否执行成功为准，不按包数量判失败
+    const ok = res?.ok !== undefined ? !!res.ok : !res?.error;
+    return { ok, message: ok ? `${pkgs.length} 个包` : (res?.error || '读取包列表失败'), result: res };
   }
   if (['安装', 'install', 'add'].includes(sub)) {
     const rawSpecs = [...p.positionals];
     const specs = parsePackageSpecs(rawSpecs.join(' '));
     const requirementsRaw = p.last('requirements');
-    const requirements = requirementsRaw ? resolvePath(ctx.cwd, requirementsRaw) : specs.requirements;
+    const requirements = requirementsRaw
+      ? resolvePath(ctx.cwd, requirementsRaw)
+      : (specs.requirements ? resolvePath(ctx.cwd, specs.requirements) : '');
     if (!specs.packages.length && !requirements) {
       throw new CliUsageError('缺少要安装的包名，例如：python 安装 requests pandas --镜像 tsinghua（或 --需求 requirements.txt）');
     }
     const mirror = String(p.last('mirror') || '').trim();
     const mirrorUrlRaw = String(p.last('mirrorUrl') || '').trim();
-    const resolvedMirror = resolveMirrorUrl(mirror || (mirrorUrlRaw ? 'custom' : ''), mirrorUrlRaw);
+    const mirrorKey = mirror.toLowerCase();
+    const allowedMirrors = Object.keys(PYTHON_MIRRORS);
+    if (mirrorKey && !allowedMirrors.includes(mirrorKey) && !/^https?:\/\//i.test(mirrorKey)) {
+      throw new CliUsageError(`--镜像 不支持：${mirror}（可用 ${allowedMirrors.join(' / ')} 或 http(s) URL）`);
+    }
+    if (mirrorUrlRaw && !/^https?:\/\//i.test(mirrorUrlRaw)) {
+      throw new CliUsageError(`--镜像地址 需要 http(s) URL，收到：${mirrorUrlRaw}`);
+    }
+    if (mirrorKey === 'custom' && !mirrorUrlRaw) {
+      throw new CliUsageError('--镜像 custom 需要同时提供 --镜像地址 <URL>');
+    }
+    const resolvedMirror = resolveMirrorUrl(
+      /^https?:\/\//i.test(mirror) ? mirror : (mirrorKey || (mirrorUrlRaw ? 'custom' : '')),
+      mirrorUrlRaw,
+    );
     const timeoutSec = Number(p.last('timeout')) || 600;
     const res = await py.pipInstall({
       interpreter: iopts.interpreter,
@@ -792,6 +938,7 @@ const AI_VALUE_FLAGS: FlagAliases = {
 };
 const AI_BOOL_FLAGS: FlagAliases = {
   noInspect: ['不检查页面', 'no-inspect', 'no-inspect-page', 'noinspect'],
+  force: ['force', '覆盖', '强制'],
 };
 
 function aiCatalog(): any[] {
@@ -824,10 +971,23 @@ function printAiConfig(ctx: ActionCtx, c: any): Promise<void> {
   );
 }
 
+async function fileExists(ctx: ActionCtx, abs: string): Promise<boolean> {
+  try {
+    if (ctx.electron?.fsExists) {
+      const st = await ctx.electron.fsExists(abs);
+      return !!st?.exists;
+    }
+    await ctx.electron.readFile(abs, 'utf-8');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function aiGenerateFlow(
   ctx: ActionCtx,
   ai: any,
-  opts: { instruction: string; currentWorkflow?: any; inspectPage: boolean; outArg?: string },
+  opts: { instruction: string; currentWorkflow?: any; inspectPage: boolean; outArg?: string; force?: boolean },
 ): Promise<ActionOutcome> {
   const res = await ai.generateWorkflow({
     instruction: opts.instruction,
@@ -841,6 +1001,9 @@ async function aiGenerateFlow(
   if (opts.outArg !== undefined) {
     const outAbs = resolvePath(ctx.cwd, String(opts.outArg || ''));
     if (!outAbs) throw new CliUsageError('--输出 不能为空');
+    if (!opts.force && await fileExists(ctx, outAbs)) {
+      throw new CliUsageError(`目标文件已存在：${outAbs}（使用 --force 覆盖）`);
+    }
     const workflow = normalized.workflow as any;
     const payload = {
       ...workflow,
@@ -1020,6 +1183,7 @@ async function runAi(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> {
       currentWorkflow,
       inspectPage: !p.flag('noInspect'),
       outArg: p.last('out'),
+      force: p.flag('force'),
     });
   }
   if (['修复', 'repair', 'fix'].includes(sub)) {
@@ -1041,7 +1205,13 @@ async function runAi(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> {
       throw new CliUsageError(`流程文件解析失败（${abs}）：${e?.message || e}`);
     }
     const instruction = `请修复以下流程在运行中失败的步骤：${problem}。尽量只修改有问题的节点，保持其余结构、组件类型和配置不变。`;
-    return aiGenerateFlow(ctx, ai, { instruction, currentWorkflow, inspectPage: true, outArg: p.last('out') });
+    return aiGenerateFlow(ctx, ai, {
+      instruction,
+      currentWorkflow,
+      inspectPage: !p.flag('noInspect'),
+      outArg: p.last('out'),
+      force: p.flag('force'),
+    });
   }
   throw new CliUsageError(`未知子命令：${sub}（可用：配置/设置/模型列表/测试连接/对话/生成流程/修复）`);
 }
@@ -1100,6 +1270,7 @@ const REC_BOOL_FLAGS: FlagAliases = {
   noMouse: ['不含鼠标', 'no-mouse', 'nomouse'],
   noKeyboard: ['不含键盘', 'no-keyboard', 'nokeyboard'],
   noScroll: ['不含滚轮', 'no-scroll', 'noscroll'],
+  force: ['force', '覆盖', '强制'],
 };
 
 async function runRecord(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> {
@@ -1109,6 +1280,9 @@ async function runRecord(rest: string[], ctx: ActionCtx): Promise<ActionOutcome>
   const outArg = String(p.last('out') ?? p.positionals[0] ?? '').trim();
   if (!outArg) throw new CliUsageError('缺少输出流程文件路径，例如：录制 out.rpa.json --时长 5（或录制 out.rpa.json 后在终端按回车停止）');
   const outAbs = resolvePath(ctx.cwd, outArg);
+  if (!p.flag('force') && await fileExists(ctx, outAbs)) {
+    throw new CliUsageError(`目标文件已存在：${outAbs}（使用 --force 覆盖）`);
+  }
   const durationRaw = p.last('duration');
   let durationSec = 0;
   if (durationRaw !== undefined) {
@@ -1482,13 +1656,18 @@ async function runVars(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> {
   if (['新增', 'add', 'new'].includes(sub)) {
     const name = String(p.last('name') || p.positionals.shift() || '').trim();
     if (!name) throw new CliUsageError('缺少变量名：--名称 <变量名>');
-    const typeRaw = String(p.last('type') || 'string').trim().toLowerCase();
+    const existing = vars.find((v) => v.name === name);
+    // upsert 已有变量时，未提供的 --类型 / --默认值 / --说明 保留原值，避免无意清空或把类型改回 string
+    const typeRaw = p.last('type') !== undefined
+      ? String(p.last('type')).trim().toLowerCase()
+      : String(existing?.type || 'string').trim().toLowerCase();
     if (!VAR_TYPES.includes(typeRaw)) throw new CliUsageError(`变量类型不支持：${typeRaw}（可用 ${VAR_TYPES.join(' / ')}）`);
-    const exists = vars.some((v) => v.name === name);
     const rawDefault = p.last('defaultValue');
-    const defaultValue = rawDefault === undefined ? '' : coerceVarDefaultByType(typeRaw, rawDefault);
+    const defaultValue = rawDefault === undefined
+      ? (existing ? existing.defaultValue : '')
+      : coerceVarDefaultByType(typeRaw, rawDefault);
     const desc = p.last('desc');
-    if (exists) {
+    if (existing) {
       // 与 GUI addVariable 一致：同名更新而不是重复添加
       flow.variables = vars.map((v) => v.name === name ? {
         ...v, type: typeRaw, defaultValue,
@@ -1500,6 +1679,7 @@ async function runVars(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> {
         ...(desc !== undefined ? { description: desc } : {}),
       }];
     }
+    const exists = !!existing;
     await saveFlowFile(ctx, abs, flow, { original, label: `vars add ${name}` });
     await ctx.out(`${exists ? '已更新' : '已新增'}变量：${name}（${typeRaw}${rawDefault === undefined ? '' : ` = ${JSON.stringify(defaultValue)}`}）`);
     return { ok: true, message: `${exists ? '变量已更新' : '变量已新增'}`, result: { file: abs, variable: flow.variables.find((v: any) => v.name === name) } };
@@ -1885,9 +2065,28 @@ async function runNodes(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> 
     const from = findNode(nodes, fromRef);
     const to = findNode(nodes, toRef);
     if (from.id === to.id) throw new CliUsageError('Cannot connect a node to itself');
-    const handle = String(p.last('handle') || 'default');
+    const fromType = String(from?.data?.activityType || '');
+    if (fromType === 'flow.end') throw new CliUsageError('Cannot connect from a flow.end node (it has no outlets)');
+    const outlets = outletsOf(fromType);
+    let handle = String(p.last('handle') || '').trim();
+    if (outlets.length > 0) {
+      const allowed = outlets.map((o) => o.handle);
+      if (!handle) handle = 'default';
+      if (!allowed.includes(handle)) {
+        throw new CliUsageError(`Invalid outlet "${handle}" for ${from.id} (${fromType}); available: ${allowed.join(', ')}`);
+      }
+    } else {
+      if (handle && handle !== 'default') {
+        throw new CliUsageError(`Invalid outlet "${handle}" for ${from.id} (${fromType}); available: default`);
+      }
+      handle = 'default';
+    }
     if (edges.some((e) => e.source === from.id && e.target === to.id && (e.sourceHandle || 'default') === handle)) {
       throw new CliUsageError(`Edge already exists: ${from.id} -> ${to.id} (${handle})`);
+    }
+    const existingOutlet = edges.find((e) => e.source === from.id && (e.sourceHandle || 'default') === handle);
+    if (existingOutlet) {
+      throw new CliUsageError(`Outlet ${from.id} (${handle}) is already connected to ${existingOutlet.target}; disconnect it first`);
     }
     const edge = makeEdge(from.id, to.id, handle);
     flow.edges = [...edges, edge];
@@ -1947,8 +2146,11 @@ async function runNodes(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> 
     } else {
       target = { parentId: null, handle: null, index: -1 };
     }
+    if (target.parentId === null && !nodes.some((n) => String(n?.data?.activityType || '') === 'start' || n?.id === 'start')) {
+      throw new CliUsageError('Flow has no start node; cannot insert a step into the root flow');
+    }
     const edit = insertStep(nodes, edges, newNode, target);
-    if (!edit.ok) throw new Error(edit.reason || 'Failed to insert node');
+    if (!edit.ok) throw new CliUsageError(edit.reason || 'Failed to insert node');
     flow.nodes = edit.nodes;
     flow.edges = edit.edges;
     await save(`nodes add ${newNode.data.activityType} (${newNode.id})`);
@@ -1960,7 +2162,7 @@ async function runNodes(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> 
     if (!ref) throw new CliUsageError('Missing node id or label: nodes remove <flow-file> <node>');
     const node = findNode(nodes, ref);
     const edit = removeStep(nodes, edges, node.id);
-    if (!edit.ok) throw new Error('Cannot remove this node (start nodes cannot be removed)');
+    if (!edit.ok) throw new CliUsageError('Cannot remove this node (start nodes cannot be removed)');
     flow.nodes = edit.nodes;
     flow.edges = edit.edges;
     await save(`nodes remove ${node.id}`);
@@ -2012,6 +2214,9 @@ async function runNodes(rest: string[], ctx: ActionCtx): Promise<ActionOutcome> 
     if (!ref) throw new CliUsageError(`Missing node id or label: nodes ${sub} <flow-file> <node>`);
     const node = findNode(nodes, ref);
     const disabled = sub === 'disable';
+    if (disabled && isProtectedStartNode(node)) {
+      throw new CliUsageError('Cannot disable the start node');
+    }
     flow.nodes = nodes.map((n) => n.id === node.id ? { ...n, data: { ...n.data, disabled } } : n);
     await save(`nodes ${sub} ${node.id}`);
     await ctx.out(`${disabled ? 'Disabled' : 'Enabled'} node ${node.id} (${node?.data?.label || ''})`);

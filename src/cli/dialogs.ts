@@ -78,10 +78,11 @@ export async function terminalInput(
   },
 ): Promise<{ ok: boolean; value: string; canceled: boolean }> {
   const label = opts.title && opts.title.trim() ? opts.title.trim() : '请输入';
-  const def = opts.defaultValue ? String(opts.defaultValue) : '';
-  const defHint = def ? ` [${def}]` : '';
-  const text = withHeader([opts.message], `${label}${defHint}: `);
   const secret = opts.inputType === 'password';
+  const def = opts.defaultValue ? String(opts.defaultValue) : '';
+  // 密码字段的默认值绝不拼进提示文字（会进入终端日志/stderr）
+  const defHint = def && !secret ? ` [${def}]` : '';
+  const text = withHeader([opts.message], `${label}${defHint}: `);
   for (;;) {
     const raw = await ask(io, text, { secret });
     if (raw === null) return { ok: false, value: '', canceled: true };
@@ -188,9 +189,10 @@ export async function terminalForm(
         break;
       }
       const def = field.defaultValue || '';
+      const defHint = def && field.type !== 'password' ? ` [${def}]` : '';
       const raw = await ask(
         io,
-        `${field.label}${def ? ` [${def}]` : ''}${req}: `,
+        `${field.label}${defHint}${req}: `,
         { secret: field.type === 'password' },
       );
       if (raw === null) return { ok: false, values: null, canceled: true };

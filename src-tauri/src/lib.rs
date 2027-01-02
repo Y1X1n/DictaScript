@@ -5,7 +5,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, Window};
+use tauri::{AppHandle, Window};
 
 /// 无边框窗口的最小化 / 最大化切换 / 关闭 / 从最小化恢复（编辑器工具栏的自绘窗口按钮用）。
 #[tauri::command]

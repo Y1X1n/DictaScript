@@ -7,7 +7,13 @@
  */
 import { WorkflowEngine, type EngineOptions } from '../engines/execution-engine';
 import { validateFlow } from '../utils/flow-validator';
-import type { Variable } from '../types';
+import { runSummaryMessage } from '../utils/run-summary';
+import type { FailedStep, RunSummary, Variable } from '../types';
+
+/** CLI 退出码约定：参数/流程文件错误 2；完成但有失败步骤（partial）3（区别于机器人模式的 2） */
+export const CLI_USAGE_EXIT_CODE = 2;
+export const CLI_PARTIAL_EXIT_CODE = 3;
+export const CLI_CANCELLED_EXIT_CODE = 130;
 
 export interface CliFlowInfo {
   /** run / validate / schedule / python / ai / browser / record / catalog */
@@ -31,6 +37,11 @@ export interface CliFlowInfo {
   step?: boolean;
 }
 
+export interface CliFinishDetails {
+  outcome?: 'success' | 'partial' | 'failed' | 'cancelled';
+  failedSteps?: FailedStep[];
+}
+
 export interface CliApi {
   info?: () => Promise<CliFlowInfo | null>;
   log?: (level: string, message: string) => Promise<any>;
@@ -41,6 +52,7 @@ export interface CliApi {
     errors?: string[] | null,
     warnings?: string[] | null,
     exitCode?: number | null,
+    details?: CliFinishDetails | null,
   ) => Promise<any>;
   /** 终端提示并读取一行（--交互 / 单步调试 / 断点 / 录制停止用） */
   prompt?: (text: string, secret?: boolean) => Promise<string>;
@@ -55,6 +67,7 @@ type FinishFn = (
   errors?: string[],
   warnings?: string[],
   exitCode?: number | null,
+  details?: CliFinishDetails | null,
 ) => Promise<void>;
 
 /** 运行时变量里可能有页面/元素对象或循环引用：安全转成可 JSON 序列化的普通对象 */
@@ -98,10 +111,10 @@ function createChannel(api: CliApi): { log: (level: string, message: string) => 
       /* 忽略日志发送失败 */
     }
   };
-  const finish: FinishFn = async (ok, message, variables, errors, warnings, exitCode) => {
+  const finish: FinishFn = async (ok, message, variables, errors, warnings, exitCode, details) => {
     if (pending.length) await Promise.all(pending);
     try {
-      await api.finished?.(ok, message, variables, errors || null, warnings || null, exitCode);
+      await api.finished?.(ok, message, variables, errors || null, warnings || null, exitCode, details || null);
     } catch {
       /* 输出管道已断开也不影响退出 */
     }
@@ -114,29 +127,29 @@ async function loadCliFlow(
   finish: FinishFn,
 ): Promise<{ info: CliFlowInfo; flow: any } | null> {
   if (!api?.info) {
-    await finish(false, 'CLI 模式不可用：缺少 cli.info 接口', null);
+    await finish(false, 'CLI 模式不可用：缺少 cli.info 接口', null, undefined, undefined, 1);
     return null;
   }
   let info: CliFlowInfo | null;
   try {
     info = await api.info();
   } catch (err: any) {
-    await finish(false, `读取 CLI 任务失败: ${err?.message || err}`, null);
+    await finish(false, `读取 CLI 任务失败: ${err?.message || err}`, null, undefined, undefined, 1);
     return null;
   }
   if (!info) {
-    await finish(false, '当前不是 CLI 模式', null);
+    await finish(false, '当前不是 CLI 模式', null, undefined, undefined, 1);
     return null;
   }
   let flow: any;
   try {
     flow = JSON.parse(info.workflowJson);
   } catch (err: any) {
-    await finish(false, `流程文件解析失败: ${err?.message || err}`, null);
+    await finish(false, `流程文件解析失败: ${err?.message || err}`, null, undefined, undefined, CLI_USAGE_EXIT_CODE);
     return null;
   }
   if (!flow || typeof flow !== 'object' || !Array.isArray(flow.nodes)) {
-    await finish(false, '流程文件无效：缺少 nodes 数组', null);
+    await finish(false, '流程文件无效：缺少 nodes 数组', null, undefined, undefined, CLI_USAGE_EXIT_CODE);
     return null;
   }
   return { info, flow };
@@ -164,7 +177,7 @@ export async function runCliFlow(api: CliApi): Promise<void> {
   const known = new Set(declared.map((v) => v?.name));
   const unknown = Object.keys(overrides).filter((name) => !known.has(name));
   if (unknown.length) {
-    await finish(false, `未知变量 --var ${unknown.join(', ')}：流程文件没有声明`, null);
+    await finish(false, `未知变量 --var ${unknown.join(', ')}：流程文件没有声明`, null, undefined, undefined, CLI_USAGE_EXIT_CODE);
     return;
   }
   const variables: Variable[] = declared.map((v) => (
@@ -180,7 +193,7 @@ export async function runCliFlow(api: CliApi): Promise<void> {
       Array.isArray(flow.elements) ? flow.elements : [],
     );
   } catch (err: any) {
-    await finish(false, `加载流程失败: ${err?.message || err}`, null);
+    await finish(false, `加载流程失败: ${err?.message || err}`, null, undefined, undefined, CLI_USAGE_EXIT_CODE);
     return;
   }
 
@@ -199,12 +212,12 @@ export async function runCliFlow(api: CliApi): Promise<void> {
       for (const n of flow.nodes) if (n?.id) breakpoints.add(String(n.id));
     }
   } catch (err: any) {
-    await finish(false, String(err?.message || err), null);
+    await finish(false, String(err?.message || err), null, undefined, undefined, CLI_USAGE_EXIT_CODE);
     return;
   }
   const needTerminal = !!info.step || breakpoints.size > 0;
   if (needTerminal && !api.prompt) {
-    await finish(false, '--step / --breakpoint requires --interactive in a terminal', null);
+    await finish(false, '--step / --breakpoint requires --interactive in a terminal', null, undefined, undefined, CLI_USAGE_EXIT_CODE);
     return;
   }
 
@@ -228,8 +241,15 @@ export async function runCliFlow(api: CliApi): Promise<void> {
   const engineOptions: EngineOptions = {
     onLog: (level, message) => log(level, message),
     onNodeStart: (nodeId) => log('info', `▶ Node: ${labelOf(nodeId)}`),
-    onNodeComplete: (nodeId) => {
-      if (!engine.wasStopped()) log('success', `✓ Done: ${labelOf(nodeId)}`);
+    onNodeComplete: (nodeId, result) => {
+      if (engine.wasStopped()) return;
+      const failed = !!(result && typeof result === 'object' && (result as any).success === false);
+      if (failed) {
+        const detail = (result as any).error || (result as any).message;
+        log('warn', `✗ Not completed: ${labelOf(nodeId)}${detail ? ` - ${detail}` : ''}`);
+      } else {
+        log('success', `✓ Done: ${labelOf(nodeId)}`);
+      }
     },
     onNodeError: (nodeId, error) => {
       const message = String(error?.message || error || 'Unknown error');
@@ -275,18 +295,22 @@ export async function runCliFlow(api: CliApi): Promise<void> {
   }
 
   let error: string | null = null;
+  let summary: RunSummary | null = null;
   try {
-    await engine.run(engineOptions);
+    summary = await engine.run(engineOptions);
   } catch (err: any) {
     error = String(err?.message || err);
   }
   // 用户主动停止（断点/单步提示按 q）与上游 robot/GUI 的 cancelled 约定一致：退出码 130，不是失败也不是成功
   let cancelled = false;
   try {
-    if (!error && engine.wasStopped()) cancelled = true;
+    if (!error && (summary?.outcome === 'stopped' || engine.wasStopped())) cancelled = true;
   } catch {
     /* 忽略 */
   }
+  // 默认 failOnError:false 下失败步骤不会抛异常：按 PR #41 的 RunSummary 语义判为 partial（ok=false）
+  const failedSteps = !error && !cancelled && summary ? summary.failedSteps : [];
+  const partial = failedSteps.length > 0;
 
   let runtimeVars: Record<string, any> = {};
   try {
@@ -294,13 +318,24 @@ export async function runCliFlow(api: CliApi): Promise<void> {
   } catch {
     /* 忽略取变量失败 */
   }
+  const outcome: CliFinishDetails['outcome'] = error
+    ? 'failed'
+    : cancelled
+      ? 'cancelled'
+      : partial
+        ? 'partial'
+        : 'success';
+  const message = error
+    || (cancelled ? 'Run stopped by user' : partial ? runSummaryMessage(summary!) : '运行成功');
+  const exitCode = cancelled ? CLI_CANCELLED_EXIT_CODE : partial ? CLI_PARTIAL_EXIT_CODE : undefined;
   await finish(
-    !error && !cancelled,
-    error || (cancelled ? 'Run stopped by user' : '运行成功'),
+    !error && !cancelled && !partial,
+    message,
     safeVariables(runtimeVars),
     undefined,
     undefined,
-    cancelled ? 130 : undefined,
+    exitCode,
+    { outcome, failedSteps },
   );
 }
 

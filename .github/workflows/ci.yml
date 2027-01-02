@@ -41,6 +41,15 @@ jobs:
       - name: CLI runner checks
         run: node scripts/run-cli-check.mjs
 
+      - name: Prepare frontendDist placeholder for Rust checks
+        run: node -e "require('fs').mkdirSync('dist', { recursive: true })"
+
+      - name: Rust library tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Rust CLI launcher check
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --bin dicta
+
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -68,6 +77,15 @@ jobs:
 
       - name: Build script unit tests (commands mocked)
         run: node --test scripts/tests/macos-bundle.test.mjs scripts/tests/tauri-test.test.mjs
+
+      - name: Prepare frontendDist placeholder for Rust checks
+        run: node -e "require('fs').mkdirSync('dist', { recursive: true })"
+
+      - name: Rust library tests
+        run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Rust CLI launcher check
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --bin dicta
 
       - name: macOS input and clipboard tests (mocked)
         run: python -m unittest discover -s src-python/tests -p "test_macos_headless.py" -v

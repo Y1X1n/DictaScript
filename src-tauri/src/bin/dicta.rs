@@ -12,10 +12,13 @@ use serde_json::json;
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
-    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
     static CHILD_HANDLE: AtomicUsize = AtomicUsize::new(0);
-    static OLD_CONSOLE_CP: AtomicU32 = AtomicU32::new(0);
+    static JOB_HANDLE: AtomicUsize = AtomicUsize::new(0);
+    static OLD_OUTPUT_CP: AtomicU32 = AtomicU32::new(0);
+    static OLD_INPUT_CP: AtomicU32 = AtomicU32::new(0);
+    static CTRL_REQUESTED: AtomicBool = AtomicBool::new(false);
 
     const CTRL_C_EVENT: u32 = 0;
     const CTRL_BREAK_EVENT: u32 = 1;
@@ -23,15 +26,37 @@ mod win {
     const CTRL_LOGOFF_EVENT: u32 = 5;
     const CTRL_SHUTDOWN_EVENT: u32 = 6;
     const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
 
     #[link(name = "kernel32")]
     extern "system" {
         fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn TerminateProcess(handle: *mut c_void, exit_code: u32) -> i32;
+        fn TerminateJobObject(job: *mut c_void, exit_code: u32) -> i32;
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
         fn GetConsoleOutputCP() -> u32;
         fn SetConsoleOutputCP(code_page: u32) -> i32;
+        fn GetConsoleCP() -> u32;
+        fn SetConsoleCP(code_page: u32) -> i32;
+    }
+
+    /// 终止子进程及 Job Object 里的全部后代（Python 后端 / WebView2 等）
+    pub fn terminate_child(exit_code: u32) {
+        let job = JOB_HANDLE.load(Ordering::SeqCst);
+        if job != 0 {
+            unsafe {
+                TerminateJobObject(job as *mut c_void, exit_code);
+            }
+        }
+        let raw = CHILD_HANDLE.load(Ordering::SeqCst);
+        if raw != 0 {
+            unsafe {
+                TerminateProcess(raw as *mut c_void, exit_code);
+            }
+        }
     }
 
     unsafe extern "system" fn on_ctrl(event: u32) -> i32 {
@@ -39,15 +64,12 @@ mod win {
             event,
             CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
         ) {
-            let raw = CHILD_HANDLE.load(Ordering::SeqCst);
-            if raw != 0 {
-                unsafe {
-                    TerminateProcess(raw as *mut c_void, 130);
-                }
-            }
+            CTRL_REQUESTED.store(true, Ordering::SeqCst);
+            terminate_child(130);
+            restore_console();
         }
-        restore_console();
-        0 // FALSE：交给默认处理，包装器随之退出
+        // TRUE：阻止默认处理器直接终止包装器（0xC000013A）；让主线程走完 wait / 输出线程回收 / 清理并按 130 退出
+        1
     }
 
     pub fn install_ctrl_handler() {
@@ -57,9 +79,21 @@ mod win {
     }
 
     pub fn set_child_pid(pid: u32) {
+        // 用 Job Object 把主进程及其后代进程归到一组，Ctrl+C 时整棵进程树一起清理
+        let job = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+        if !job.is_null() {
+            JOB_HANDLE.store(job as usize, Ordering::SeqCst);
+        }
         // 持有真实进程句柄，避免子进程退出后 PID 被复用导致误杀其他进程
-        let h = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-        CHILD_HANDLE.store(h as usize, Ordering::SeqCst);
+        let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, 0, pid) };
+        if !h.is_null() {
+            CHILD_HANDLE.store(h as usize, Ordering::SeqCst);
+            if !job.is_null() {
+                unsafe {
+                    AssignProcessToJobObject(job, h);
+                }
+            }
+        }
     }
 
     pub fn clear_child_pid() {
@@ -69,24 +103,45 @@ mod win {
                 CloseHandle(raw as *mut c_void);
             }
         }
+        let job = JOB_HANDLE.swap(0, Ordering::SeqCst);
+        if job != 0 {
+            unsafe {
+                CloseHandle(job as *mut c_void);
+            }
+        }
     }
 
-    /// 临时把控制台输出代码页切到 UTF-8，原代码页存入静态变量供正常退出/Ctrl+C 恢复。
+    pub fn ctrl_requested() -> bool {
+        CTRL_REQUESTED.load(Ordering::SeqCst)
+    }
+
+    /// 临时把控制台输入/输出代码页切到 UTF-8，原代码页存入静态变量供正常退出/Ctrl+C 恢复。
     pub fn use_utf8_console() {
         unsafe {
-            let old = GetConsoleOutputCP();
-            if old != 0 && old != 65001 {
+            let old_out = GetConsoleOutputCP();
+            if old_out != 0 && old_out != 65001 {
                 SetConsoleOutputCP(65001);
-                OLD_CONSOLE_CP.store(old, Ordering::SeqCst);
+                OLD_OUTPUT_CP.store(old_out, Ordering::SeqCst);
+            }
+            let old_in = GetConsoleCP();
+            if old_in != 0 && old_in != 65001 {
+                SetConsoleCP(65001);
+                OLD_INPUT_CP.store(old_in, Ordering::SeqCst);
             }
         }
     }
 
     pub fn restore_console() {
-        let old = OLD_CONSOLE_CP.swap(0, Ordering::SeqCst);
-        if old != 0 {
+        let old_out = OLD_OUTPUT_CP.swap(0, Ordering::SeqCst);
+        if old_out != 0 {
             unsafe {
-                SetConsoleOutputCP(old);
+                SetConsoleOutputCP(old_out);
+            }
+        }
+        let old_in = OLD_INPUT_CP.swap(0, Ordering::SeqCst);
+        if old_in != 0 {
+            unsafe {
+                SetConsoleCP(old_in);
             }
         }
     }
@@ -107,7 +162,15 @@ fn locate_app() -> Result<PathBuf, String> {
         }
     }
     let dir = self_exe.parent().ok_or_else(|| "Failed to get the launcher directory".to_string())?;
-    for name in ["DictaScript.exe", "DictaScript-debug.exe", "dictascript.exe", "DictaScript", "dictascript"] {
+    for name in [
+        "DictaScript.exe",
+        "DictaScript-debug.exe",
+        "dictascript.exe",
+        "dictascript-debug.exe",
+        "DictaScript-debug",
+        "DictaScript",
+        "dictascript",
+    ] {
         let cand = dir.join(name);
         if !cand.is_file() {
             continue;
@@ -126,7 +189,17 @@ fn locate_app() -> Result<PathBuf, String> {
 }
 
 fn fail(msg: String, code: u8) -> ! {
-    if std::env::args_os().skip(1).any(|a| a == "--json") {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let wants_json = args.iter().enumerate().any(|(i, a)| {
+        a == "--json"
+            || a.to_string_lossy().eq_ignore_ascii_case("--输出结果=json")
+            || (a == "--输出结果"
+                && args
+                    .get(i + 1)
+                    .map(|v| v.to_string_lossy().trim().eq_ignore_ascii_case("json"))
+                    .unwrap_or(false))
+    });
+    if wants_json {
         println!("{}", json!({"ok": false, "error": msg, "result": null, "durationMs": 0}));
     } else {
         let _ = writeln!(std::io::stderr(), "Error: {msg}");
@@ -174,7 +247,13 @@ fn main() -> ExitCode {
     };
 
     #[cfg(windows)]
-    win::set_child_pid(child.id());
+    {
+        win::set_child_pid(child.id());
+        // 极短窗口内按过 Ctrl+C：子进程还没登记时已收到事件，这里补一次终止
+        if win::ctrl_requested() {
+            win::terminate_child(130);
+        }
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -191,11 +270,19 @@ fn main() -> ExitCode {
 
     let status = child.wait();
     #[cfg(windows)]
+    let ctrl_requested = win::ctrl_requested();
+    #[cfg(windows)]
     win::clear_child_pid();
     let _ = t_out.join();
     let _ = t_err.join();
     #[cfg(windows)]
     win::restore_console();
+
+    #[cfg(windows)]
+    if ctrl_requested {
+        // 与 help / README 承诺一致：Ctrl+C 以 130 退出，且已完成子进程等待与清理
+        return ExitCode::from(130);
+    }
 
     match status {
         Ok(s) => {

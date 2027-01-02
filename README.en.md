@@ -34,7 +34,7 @@ The desktop UI is currently in Chinese; UI labels below are quoted in Chinese wi
 
 ### Run from the command line (CLI)
 
-`dicta.exe` in the install directory is the terminal entry point: it waits for completion and returns the exit code; running it with no arguments prints help. Launch the GUI with `DictaScript.exe` (no arguments). Calling `DictaScript.exe ...` directly also works for CLI use (pipes/redirection, Git Bash, scripts); prefer `dicta.exe` in interactive cmd/PowerShell.
+`dicta.exe` in the install directory is the Windows terminal CLI entry point: it waits for completion and returns the exit code; running it with no arguments prints help. The installer does not add `dicta` to PATH automatically; run it from the install directory (for example `& "C:\Program Files\DictaScript\dicta.exe" run ...`) or add that directory to PATH yourself. Launch the GUI with `DictaScript.exe` (no arguments). Calling `DictaScript.exe ...` directly also works for CLI use (pipes/redirection, Git Bash, scripts); prefer `dicta.exe` in interactive cmd/PowerShell. The `dicta` launcher is currently built for Windows only.
 
 Commands and options use English names (AI/script friendly; legacy Chinese aliases remain accepted). See `dicta help` for the full list:
 
@@ -69,15 +69,16 @@ Mapping to GUI features:
 - `new` / `info` / `export-flow` / `export-exe`: new flow template, flow summary/steps, save/normalize `.rpa.json` (with optional rename), export portable robot EXE folder.
 - `catalog` (catalog): list/search activities and show parameters/defaults/outputs (`catalog show <type>`).
 - `vars` / `elements`: file-level variable and element-library management (add/set/rename/delete/selector; variable rename rewrites `{{refs}}`; element list shows reference counts, `set` updates selector/type, `selector` prints a selector; element delete clears node references; visual picking/re-picking stays in the GUI).
-- `nodes`: file-level node editing with the editor's list model — `list`, `tree` (nested step tree like the GUI list mode, including blocks and unconnected steps), `edges`, `connect`/`disconnect`, `add` (`--after <node>` / `--parent <container> --handle <branch> --index <n>`), `remove`, `set-config`, `rename`, `disable`/`enable`, `layout`.
-- `undo` / `redo` / `history` / `history clear <flow-file>`: every file-changing command (nodes / vars / elements) records the before/after state in `<flow>.history.json` next to the flow (max 50 entries, like the GUI undo stack). Undo/redo refuse when the flow was saved by something else after the last entry; add `--force` to discard those changes. Delete the history file or run `history clear` to drop it.
-- `schedule` (schedule): list/status/create/update/remove/enable/disable/run-now/logs/read-log/clear-logs/reveal-logs; `run` executes the task's flow headlessly with retries, auto-disable and the same run-log archive.
-- `python`: detect interpreter, list/install/uninstall packages (mirrors, upgrade, user-site, requirements), modules directory (optionally open it).
-- `ai`: show/save config, list models, test connection, chat, generate flow (`--out <file>`, `--current <file>`, `--no-inspect`), repair a flow (`ai repair <flow> <problem> --out <file>`).
+- `nodes`: file-level node editing with the editor's list model — `list`, `tree` (nested step tree like the GUI list mode, including blocks and unconnected steps), `edges`, `connect`/`disconnect` (`connect` validates outlet handles and allows one edge per outlet), `add` (`--after <node>` / `--parent <container> --handle <branch> --index <n>`), `remove`, `set-config`, `rename`, `disable`/`enable` (the start node cannot be disabled), `layout`.
+- `undo` / `redo` / `history` / `history clear <flow-file>`: every file-changing command (nodes / vars / elements) records the before/after state in the history sidecar next to the flow: replace the flow's trailing `.json` with `.history.json` (e.g. `demo.rpa.json` → `demo.rpa.history.json`; max 50 entries, like the GUI undo stack). Undo/redo refuse when the flow was saved by something else after the last entry; add `--force` to discard those changes. Delete the history file or run `history clear` to drop it.
+- `schedule` (schedule): list/status/create/add/update/remove/enable/disable/run-now/logs/read-log/clear-logs/reveal-logs; `run` executes the task's flow headlessly with retries, auto-disable and the same run-log archive; partial results count as failures for retry/auto-disable, and `--fire-at` accepts ISO 8601 only. CLI and an open editor each keep an in-memory copy of `schedules.json`; avoid editing or running the same task from both at once (the editor may overwrite CLI changes on its next save).
+- `python`: detect interpreter, list/install/uninstall packages (mirrors, upgrade, user-site, requirements resolved relative to the caller cwd; unknown `--mirror` names are rejected), modules directory (optionally open it).
+- `ai`: show/save config, list models, test connection, chat, generate flow (`--out <file>`, `--current <file>`, `--no-inspect`, `--force`), repair a flow (`ai repair <flow> <problem> --out <file> [--no-inspect] [--force]`). `--out` refuses to overwrite existing files without `--force`.
 - `browser` (browser): start edge/chrome/built-in Chromium (`start`), picker browser (`pick`), diagnose (`diagnose`/`status`).
-- `record` (record): record global desktop input (duration or Enter to stop) and write a runnable flow file.
-- `voice`: launch the bundled voice assistant.
-- Exit codes: `0` success; `1` flow failure/timeout, validation problems, or operation failure; `130` stopped by the user (q at a step/breakpoint prompt or Ctrl+C, same as robot mode); `2` command-line or flow-file error.
+- `record` (record): record global desktop input (duration or Enter to stop) and write a runnable flow file; existing targets require `--force`.
+- `voice`: launch the bundled voice assistant (`voice-assistant\DictaScript 语音助手.exe`).
+- `--json`: stdout is one result JSON line (run `{ok,error,outcome,failedSteps,variables,durationMs}`; partial sets `ok:false` and lists `failedSteps`; validate `{ok,error,errors,warnings,durationMs}`; other commands `{ok,error,result,durationMs}`); logs/prompts go to stderr; early argument/flow-file errors also emit an error JSON line.
+- Exit codes: `0` success; `1` flow failure/timeout, validation problems, or operation failure; `2` argument or flow-file error; `3` flow completed with failed steps (partial; robot mode uses `2` for partial); `130` stopped by the user (q at a step/breakpoint prompt or Ctrl+C, same as robot mode).
 - Legacy `--run-robot <file>` / `--robot <file>` flags remain supported. Canvas/list drag editing, element picking/re-picking, themes and window buttons are inherently visual GUI interactions; the CLI equivalents are file-level operations and terminal interaction.
 
 ## Automation platform
@@ -96,7 +97,7 @@ Located under `desktop-agent/`, this is the Windows desktop floating window bund
 
 ### Bundled vs. standalone desktop assistant
 
-The platform toolbar opens the bundled version (it launches `voice-assistant\DictaScript voice.exe` from the install directory). A separate standalone desktop assistant distribution is maintained in its [own repository](https://github.com/Sky01-demon/DictaScript-VoiceAssistant). Their entry points, default hotkeys, and settings are not shared:
+The platform toolbar opens the bundled version (it launches `voice-assistant\DictaScript 语音助手.exe` from the install directory). A separate standalone desktop assistant distribution is maintained in its [own repository](https://github.com/Sky01-demon/DictaScript-VoiceAssistant). Their entry points, default hotkeys, and settings are not shared:
 
 | Which one | Where to open it | Default voice hotkey | Settings and scripts |
 | --- | --- | --- | --- |

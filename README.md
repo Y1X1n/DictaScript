@@ -32,7 +32,7 @@ DictaScript 是一个本地优先的 Windows 自动化流程（RPA）平台，�
 
 ### 命令行运行（CLI）
 
-安装目录里的 `dicta.exe` 是终端 CLI 入口：等待结束并返回退出码；直接运行不带参数会显示帮助。打开图形界面仍用 `DictaScript.exe`（无参数）。直接调用 `DictaScript.exe ...` 也支持 CLI（适合管道/重定向、Git Bash 与脚本；cmd / PowerShell 交互建议用 `dicta.exe`）。
+安装目录里的 `dicta.exe` 是 Windows 终端的 CLI 入口：等待结束并返回退出码；直接运行不带参数会显示帮助。安装包不会自动把 `dicta` 加入 PATH，请在安装目录运行（如 `& "C:\Program Files\DictaScript\dicta.exe" run ...`）或自行把安装目录加入 PATH。打开图形界面仍用 `DictaScript.exe`（无参数）。直接调用 `DictaScript.exe ...` 也支持 CLI（适合管道/重定向、Git Bash 与脚本；cmd / PowerShell 交互建议用 `dicta.exe`）。CLI 启动器目前仅随 Windows 构建产出。
 
 命令与选项统一使用英文（面向 AI/脚本；同时兼容旧中文别名），详见 `dicta help`：
 
@@ -49,13 +49,13 @@ DictaScript 是一个本地优先的 Windows 自动化流程（RPA）平台，�
 | 组件库 | `catalog list [--category] [--search]` / `catalog show <type>`（catalog） | 127 个组件的参数、默认值、输出 |
 | 变量面板 | `vars list/add/set/rename/delete <flow-file> ...`（vars） | 文件级编辑；重命名同步改写 `{{old-name}}` 引用 |
 | 元素库 | `elements list/add/set/selector/rename/delete <flow-file> ...`（elements） | 列表显示引用次数；`set` 可手动更新选择器/类型；`selector` 等价复制选择器；删除时清理节点引用（拾取/重拾需界面鼠标点选） |
-| 节点编辑（清单） | `nodes list/tree/edges/connect/disconnect/add/remove/set-config/rename/disable/enable/layout <flow-file> ...`（nodes） | 文件级节点增删改、连接/断开、重命名、持久化禁用/启用、自动排版；沿用编辑器清单插入/删除/排版规则，保留分支与循环结构；`nodes tree` 以清单模式同一棵树打印嵌套步骤（含未接入流程的步骤） |
-| 撤销 / 重做 | `undo <flow-file>` / `redo <flow-file>` / `history <flow-file>` / `history clear <flow-file>` | 每条会改文件的命令（nodes / vars / elements）都把改前、改后状态记到流程旁的 `<flow>.history.json`（最多 50 条，与编辑器撤销栈一致）；流程在 CLI 之外被保存过时 undo/redo 会拒绝，加 `--force` 才继续 |
-| 定时任务 | `schedule list/status/new/update/delete/enable/disable/run/logs/read-log/clear-logs/reveal-logs` | 完整 CRUD；`run` 支持失败重试与自动停用、写入同款运行日志 |
+| 节点编辑（清单） | `nodes list/tree/edges/connect/disconnect/add/remove/set-config/rename/disable/enable/layout <flow-file> ...`（nodes） | 文件级节点增删改、连接/断开、重命名、持久化禁用/启用、自动排版；沿用编辑器清单插入/删除/排版规则，保留分支与循环结构；`nodes tree` 以清单模式同一棵树打印嵌套步骤（含未接入流程的步骤）；`connect` 校验出口句柄且每个出口只允许一条出边，`disable` 保护开始节点；`add` 支持 `--after` / `--parent` / `--handle` / `--index` |
+| 撤销 / 重做 | `undo <flow-file>` / `redo <flow-file>` / `history <flow-file>` / `history clear <flow-file>` | 每条会改文件的命令（nodes / vars / elements）都把改前、改后状态记到流程旁的历史侧车文件（把流程名末尾的 `.json` 换成 `.history.json`，如 `demo.rpa.history.json`；最多 50 条，与编辑器撤销栈一致）；流程在 CLI 之外被保存过时 undo/redo 会拒绝，加 `--force` 才继续 |
+| 定时任务 | `schedule list/status/create/add/update/delete/enable/disable/run/logs/read-log/clear-logs/reveal-logs` | 完整 CRUD；`run` 支持失败重试与自动停用、写入同款运行日志；partial 结果按失败参与重试/自动停用；CLI 与编辑器各自持有 `schedules.json` 内存副本，避免同时从两边修改/运行同一任务（编辑器下次保存可能覆盖 CLI 改动） |
 | Python 环境 | `python detect/packages/install/uninstall/modules-dir/open-modules-dir`（py） | 解释器选择、镜像（tsinghua/aliyun/tencent/ustc/official）、--upgrade/--user |
-| AI 助手 | `ai config/set/models/test/chat/generate/repair` | `generate`/`repair` 支持 `--out` 写文件、`--current`、`--no-inspect` |
+| AI 助手 | `ai config/set/models/test/chat/generate/repair` | `generate`/`repair` 支持 `--out` 写文件（目标已存在需加 `--force`）、`--current`、`--no-inspect` |
 | 浏览器与插件 | `browser start <edge|chrome|internal>` / `browser diagnose` / `browser status` / `browser pick`（browser） | 与工具栏「拾取浏览器」「浏览器」菜单对应 |
-| 录制 | `record <output-flow-file> [--duration <seconds>] [--no-mouse] [--no-keyboard] [--no-scroll]`（record） | 终端按回车或到时长停止，生成可运行流程文件 |
+| 录制 | `record <output-flow-file> [--duration <seconds>] [--no-mouse] [--no-keyboard] [--no-scroll] [--force]`（record） | 终端按回车或到时长停止，生成可运行流程文件；目标已存在需加 `--force` |
 | 语音助手 | `voice`（voice） | 启动随包语音助手浮窗 |
 
 示例：
@@ -89,12 +89,13 @@ dicta help
 说明：
 
 - `--var <name>=<value>` 按变量声明类型转换（number / boolean / object / array，其余文本）；未声明变量报错；可重复。
-- `--json`：stdout 只打一行结果 JSON（运行 `{ok,error,variables,durationMs}`；校验 `{ok,error,errors,warnings,durationMs}`；其它命令 `{ok,error,result,durationMs}`），日志/提示/终端交互一律走 stderr。
+- `--json`：stdout 只打一行结果 JSON（运行 `{ok,error,outcome,failedSteps,variables,durationMs}`，partial 时 `ok:false` 且 `failedSteps` 列出失败步骤；校验 `{ok,error,errors,warnings,durationMs}`；其它命令 `{ok,error,result,durationMs}`），日志/提示/终端交互一律走 stderr；参数/流程文件等早期错误也会输出同风格错误 JSON。
 - `--cwd <dir>` 同时作用于 Python 后端相对路径；`--log-file <file>` 追加写日志；`--timeout <seconds>` 超时强制终止。
-- 交互类组件（输入/确认/选择/表单/文件路径）：默认无界面按「取消/跳过」并告警；`--interactive` 时全部在终端 stdin 提示（不弹窗口，支持管道喂输入，密码在真实控制台关闭回显）；`--yes` 自动确认确认框。
-- 退出码：`0` 成功；`1` 运行失败/超时/校验有问题/操作失败；`130` 用户主动停止（断点/单步提示按 `q` 或 Ctrl+C，与机器人模式一致）；`2` 命令行参数或流程文件错误。
+- 交互类组件（输入/确认/选择/表单/文件路径）：默认无界面按「取消/跳过」并告警；`--interactive` 时全部在终端 stdin 提示（不弹窗口，支持管道喂输入，密码在真实控制台关闭回显且提示不显示默认值）；`--yes` 自动确认确认框。
+- 退出码：`0` 成功；`1` 运行失败/超时/校验有问题/操作失败；`2` 命令行参数或流程文件错误；`3` 流程跑完但存在失败步骤（partial，与机器人模式的 2 区分）；`130` 用户主动停止（断点/单步提示按 `q` 或 Ctrl+C，与机器人模式一致）。
+- `schedule run` 的 partial 回执带 `{outcome:'partial', failedSteps}` 并按任务配置继续重试/自动停用；`--fire-at` 只接受 ISO 时间（如 `2027-01-01T09:00` 或 `2027-01-01 09:00`）。CLI 与已打开的编辑器各自持有 `schedules.json` 内存副本，避免同时修改/运行同一任务（编辑器下次保存可能覆盖 CLI 改动）。
 - 画布/清单拖拽、组件拾取/重拾、主题与窗口按钮属于纯界面交互；CLI 对应的是文件级操作（新建/查看/导出/变量/元素/节点）与终端交互。
-- 撤销历史保存在流程文件旁的 `<flow>.history.json`（如 `demo.rpa.history.json`），删掉它或 `history clear` 即清空；不需要历史时可直接删除该文件。
+- 撤销历史保存在流程文件旁：把流程文件名末尾的 `.json` 换成 `.history.json`（如 `demo.rpa.json` → `demo.rpa.history.json`），删掉它或 `history clear` 即清空；不需要历史时可直接删除该文件。
 - 旧参数 `--run-robot <file>` / `--robot <file>` 保持兼容。
 
 ## 自动化流程平台
@@ -113,7 +114,7 @@ dicta help
 
 ### 平台随包版与独立桌面助手
 
-平台工具栏打开的是随包版（启动安装目录中的 `voice-assistant\DictaScript voice.exe`）。另有一个维护在[单独仓库](https://github.com/Sky01-demon/DictaScript-VoiceAssistant)的独立桌面助手发行版。两者入口、默认热键和设置均不互通：
+平台工具栏打开的是随包版（启动安装目录中的 `voice-assistant\DictaScript 语音助手.exe`）。另有一个维护在[单独仓库](https://github.com/Sky01-demon/DictaScript-VoiceAssistant)的独立桌面助手发行版。两者入口、默认热键和设置均不互通：
 
 | 想使用哪一份 | 从哪里打开 | 默认语音热键 | 设置与脚本 |
 | --- | --- | --- | --- |

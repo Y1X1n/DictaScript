@@ -534,7 +534,8 @@ def pip_list(opts: dict | None = None) -> dict:
         res = _run_process(interp["exePath"], argv, env=env, timeout_ms=120000)
     packages = parse_pip_list_output(res.get("stdout", ""))
     output = (res.get("stdout", "") + ("\n" + res["stderr"] if res.get("stderr") else "")).strip()
-    ok = res.get("exitCode") == 0 and len(packages) > 0
+    # 空环境（还没有任何第三方包）也是成功，不能按包数量判失败
+    ok = res.get("exitCode") == 0
     return {"ok": ok, "packages": packages, "output": output, "interpreter": interp, "modulesDir": mod_dir, "error": "" if res.get("exitCode") == 0 else output}
 
 

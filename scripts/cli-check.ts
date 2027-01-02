@@ -8,7 +8,7 @@ import {
   type TerminalIo,
 } from '../src/cli/dialogs';
 import { registerExecutor } from '../src/engines/executors/activity-router';
-import { runCliAction, historyPathOf } from '../src/cli/actions';
+import { runCliAction, historyPathOf, resolvePath, isValidIsoFireAt } from '../src/cli/actions';
 import type { Node, Edge } from '@xyflow/react';
 
 let passed = 0;
@@ -43,18 +43,21 @@ interface Recorded {
   finishedCalls: number;
   /** 传给 cli_finished 的显式退出码（未传 = undefined，由 Rust 按 ok 推导 0/1） */
   code: number | null | undefined;
+  outcome?: string;
+  failedSteps: any[];
 }
 
 async function runWith(fn: (api: CliApi) => Promise<void>, api: Partial<CliApi>): Promise<Recorded> {
   const rec: Recorded = {
     ok: false, message: '', variables: null, errors: [], warnings: [], logs: [], logCount: 0, finishedCalls: 0, code: undefined,
+    failedSteps: [],
   };
   const full: CliApi = {
     info: api.info,
     prompt: api.prompt,
     print: api.print,
     log: api.log || (async (level, message) => { rec.logCount++; rec.logs.push(`[${level}] ${message}`); }),
-    finished: api.finished || (async (ok, message, variables, errors, warnings, code) => {
+    finished: api.finished || (async (ok, message, variables, errors, warnings, code, details) => {
       rec.finishedCalls++;
       rec.ok = ok;
       rec.message = message;
@@ -62,6 +65,8 @@ async function runWith(fn: (api: CliApi) => Promise<void>, api: Partial<CliApi>)
       rec.errors = errors || [];
       rec.warnings = warnings || [];
       rec.code = code;
+      rec.outcome = details?.outcome;
+      rec.failedSteps = details?.failedSteps || [];
     }),
   };
   await fn(full);
@@ -131,14 +136,34 @@ async function main() {
     check('失败只结束一次', rec.finishedCalls === 1, String(rec.finishedCalls));
   }
 
+  console.log('\n[3b] 默认继续执行下的失败步骤（partial）：ok=false、退出码 3、JSON 带失败步骤');
+  {
+    const workflow = {
+      nodes: [node('start', 'start'), node('bad', 'test.fail', {}), node('echo', 'test.echo', { value: 'ok' }), node('end', 'flow.end')],
+      edges: [edge('start', 'bad'), edge('bad', 'echo'), edge('echo', 'end')],
+    };
+    const rec = await run({ info: async () => makeInfo(workflow) });
+    check('partial 报告失败并带步骤摘要', rec.ok === false && rec.message.includes('完成但有 1 步失败') && rec.message.includes('bad') && rec.message.includes('boom'), rec.message);
+    check('partial 退出码 3 且 outcome/failedSteps 传回', rec.code === 3 && rec.outcome === 'partial' && rec.failedSteps.length === 1 && rec.failedSteps[0].nodeId === 'bad', JSON.stringify({ code: rec.code, outcome: rec.outcome, failed: rec.failedSteps }));
+    check('失败节点不再打 ✓ Done', !rec.logs.some(l => l.includes('✓ Done: bad')) && rec.logs.some(l => l.includes('Not completed: bad')), rec.logs.join(' | '));
+    check('后续步骤仍继续执行', rec.variables?.echoed === 'ok', JSON.stringify(rec.variables));
+  }
+
   console.log('\n[4] 未声明变量 / 坏流程文件 / 缺少接口');
   {
     const workflow = { variables: [], nodes: [node('start', 'start')], edges: [] };
     const rec = await run({ info: async () => makeInfo(workflow, { nope: 1 }) });
     check('未知变量报错', rec.ok === false && rec.message.includes('未知变量') && rec.message.includes('nope'), rec.message);
+    check('未知变量退出码 2', rec.code === 2, String(rec.code));
 
     const recBadJson = await run({ info: async () => ({ title: '', file: '', workflowJson: '{bad', variables: {} }) });
     check('坏 JSON 报错', recBadJson.ok === false && recBadJson.message.includes('解析失败'), recBadJson.message);
+    check('坏流程文件退出码 2', recBadJson.code === 2, String(recBadJson.code));
+
+    const recBadNode = await run({
+      info: async () => ({ ...makeInfo({ nodes: [node('start', 'start')], edges: [] }), fromNode: 'missing-node' }),
+    });
+    check('--from-node 节点不存在退出码 2', recBadNode.ok === false && recBadNode.code === 2 && recBadNode.message.includes('missing-node'), JSON.stringify({ code: recBadNode.code, m: recBadNode.message }));
 
     const recNoNodes = await run({ info: async () => ({ title: '', file: '', workflowJson: JSON.stringify({ edges: [] }), variables: {} }) });
     check('缺少 nodes 报错', recNoNodes.ok === false && recNoNodes.message.includes('缺少 nodes'), recNoNodes.message);
@@ -279,6 +304,10 @@ async function main() {
       await terminalInput(d.io, { title: '密码', inputType: 'password' });
       check('input 密码带 secret 标记', d.secrets[0] === true);
 
+      const pwdDefault = makeIo(['']);
+      const rPwd = await terminalInput(pwdDefault.io, { title: '密码', inputType: 'password', defaultValue: 'hunter2' });
+      check('input 密码提示不显示默认值', rPwd.ok === true && rPwd.value === 'hunter2' && !pwdDefault.prompts[0].includes('hunter2'), pwdDefault.prompts[0]);
+
       const e = makeIo([]);
       const r4 = await terminalInput(e.io, { title: '姓名' });
       check('input EOF → 取消', r4.ok === false && r4.canceled === true);
@@ -325,6 +354,13 @@ async function main() {
       const c = makeIo([]);
       const r3 = await terminalForm(c.io, { title: '登记', fields });
       check('form EOF → 取消', r3.ok === false && r3.values === null && r3.canceled === true);
+
+      const pwFields = [
+        { label: '密码', type: 'password' as const, defaultValue: 'hunter2', options: [], required: false },
+      ];
+      const pw = makeIo(['']);
+      const rPw = await terminalForm(pw.io, { title: '登录', fields: pwFields });
+      check('form 密码提示不显示默认值', rPw.ok === true && rPw.values?.密码 === 'hunter2' && !pw.prompts[0].includes('hunter2'), pw.prompts[0]);
     }
 
     // 消息与文件路径
@@ -477,6 +513,279 @@ async function main() {
 
     const recRun = await runWith(runCliFlow, { info: async () => makeInfo(workflow) });
     check('正常跑完不传显式退出码（Rust 推导 0）', recRun.ok === true && recRun.code === undefined, JSON.stringify({ ok: recRun.ok, code: recRun.code }));
+  }
+
+  console.log('\n[11] 路径/ISO 校验、schedule run partial/重试/自动停用');
+  {
+    check('resolvePath Windows', resolvePath('C:\\flows', 'a.rpa.json') === 'C:\\flows\\a.rpa.json');
+    check('resolvePath POSIX', resolvePath('/Users/a/work', 'flow.rpa.json') === '/Users/a/work/flow.rpa.json');
+    check(
+      'fire-at 只接受 ISO 时间',
+      isValidIsoFireAt('2027-01-01T09:00')
+        && isValidIsoFireAt('2027-01-01 09:00')
+        && isValidIsoFireAt('2027-01-01T09:00:00+08:00')
+        && !isValidIsoFireAt('2027/01/01 09:00')
+        && !isValidIsoFireAt('2027-02-30T09:00'),
+    );
+
+    const partialFlow = {
+      name: 'partial-schedule',
+      nodes: [node('start', 'start'), node('bad', 'test.fail', {}), node('end', 'flow.end')],
+      edges: [edge('start', 'bad'), edge('bad', 'end')],
+    };
+    interface FakeOpts { retryTimes?: number; disableAfterFailures?: number; failFirstRunNow?: boolean; parseFailFirst?: boolean; }
+    const makeFakeScheduler = (opts: FakeOpts = {}) => {
+      const tasks: any[] = [{
+        id: 't1', name: 'partial-task', workflowPath: 'C:\\flows\\x.rpa.json', enabled: true,
+        retryTimes: opts.retryTimes ?? 1, retryIntervalSeconds: 0,
+        disableAfterFailures: opts.disableAfterFailures ?? 0, consecutiveFailures: 0,
+      }];
+      const sessions = new Map<string, any>();
+      const receipts: any[] = [];
+      let seq = 0;
+      const sched: any = {
+        list: async () => JSON.parse(JSON.stringify(tasks)),
+        create: async (payload: any) => ({ id: 'new-task', ...payload }),
+        runNow: async (id: string, attempt: number) => {
+          const task = tasks.find((t) => t.id === id);
+          if (!task) return { success: false, message: '任务不存在' };
+          const total = Math.max(1, Number(task.retryTimes) || 0) + 1;
+          if (opts.failFirstRunNow && seq === 0) {
+            seq += 1;
+            return { success: false, message: '读取流程文件失败: ENOENT' };
+          }
+          const runId = `run-${++seq}`;
+          const workflowJson = opts.parseFailFirst && seq === 1 ? '{bad-json' : JSON.stringify(partialFlow);
+          sessions.set(runId, { workflowJson, attempt, total });
+          return { success: true, runId, attempt, totalAttempts: total };
+        },
+        runSource: async (runId: string) => sessions.get(runId) || null,
+        runLog: async () => true,
+        runFinished: async (runId: string, success: boolean, message: string, details?: any) => {
+          receipts.push({ runId, success, message, details });
+          const task = tasks[0];
+          if (!success) {
+            task.consecutiveFailures = (Number(task.consecutiveFailures) || 0) + 1;
+            const disableAfter = Number(task.disableAfterFailures) || 0;
+            if (disableAfter > 0 && task.consecutiveFailures >= disableAfter) task.enabled = false;
+          } else {
+            task.consecutiveFailures = 0;
+          }
+          return { success: true };
+        },
+      };
+      return { tasks, sched, receipts };
+    };
+    const runSched = async (sched: any, args: string[]) => {
+      const rec = { ok: false, message: '', result: null as any, code: undefined as number | undefined, prints: [] as string[], logs: [] as string[] };
+      const prevWindow = (globalThis as any).window;
+      (globalThis as any).window = { electronAPI: { scheduler: sched }, rpaNext: {} };
+      try {
+        await runCliAction(
+          {
+            print: async (t: string) => { rec.prints.push(t); },
+            log: async (level: string, message: string) => { rec.logs.push(`[${level}] ${message}`); },
+            finished: async (ok: boolean, message: string, result: any, _e?: any, _w?: any, code?: number | null) => {
+              rec.ok = ok; rec.message = message; rec.result = result; rec.code = code ?? undefined;
+            },
+          } as any,
+          { action: 'schedule', args, cwd: 'C:\\flows' } as any,
+        );
+      } finally {
+        (globalThis as any).window = prevWindow;
+      }
+      return rec;
+    };
+
+    {
+      const fx = makeFakeScheduler({ retryTimes: 1 });
+      const rec = await runSched(fx.sched, ['run', 't1']);
+      check(
+        'schedule run partial 按 retryTimes 重试',
+        fx.receipts.length === 2 && rec.result?.attempt === 2 && rec.result?.totalAttempts === 2,
+        JSON.stringify({ receipts: fx.receipts.length, result: rec.result }),
+      );
+      check(
+        'schedule run partial 回执带 outcome/failedSteps',
+        fx.receipts.every((r) => r.success === false && r.details?.outcome === 'partial' && r.details?.failedSteps?.length === 1),
+        JSON.stringify(fx.receipts),
+      );
+      check(
+        'schedule run partial ok=false 退出码 3 且含失败步骤摘要',
+        rec.ok === false && rec.code === 3 && rec.result?.outcome === 'partial'
+          && rec.result?.failedSteps?.length === 1 && String(rec.result?.error || '').includes('完成但有 1 步失败'),
+        JSON.stringify({ ok: rec.ok, code: rec.code, result: rec.result }),
+      );
+    }
+    {
+      const fx = makeFakeScheduler({ retryTimes: 3, disableAfterFailures: 1 });
+      const rec = await runSched(fx.sched, ['run', 't1']);
+      check(
+        '连续失败达到阈值自动停用后不再重试',
+        fx.receipts.length === 1 && fx.tasks[0].enabled === false && rec.prints.some((p) => p.includes('自动停用')),
+        JSON.stringify({ receipts: fx.receipts.length, enabled: fx.tasks[0].enabled, prints: rec.prints }),
+      );
+      check(
+        '自动停用仍按 partial 退出码 3',
+        rec.ok === false && rec.code === 3 && rec.result?.attempt === 1,
+        JSON.stringify({ code: rec.code, result: rec.result }),
+      );
+    }
+    {
+      const fx = makeFakeScheduler({ retryTimes: 1, failFirstRunNow: true });
+      const rec = await runSched(fx.sched, ['run', 't1']);
+      check(
+        'runNow 首次失败也参与重试',
+        fx.receipts.length === 1 && rec.result?.attempt === 2 && rec.prints.some((p) => p.includes('第 1/2 次尝试）失败')),
+        JSON.stringify({ receipts: fx.receipts.length, result: rec.result, prints: rec.prints }),
+      );
+      check(
+        '首次失败重试后仍为 partial 退出码 3',
+        rec.ok === false && rec.code === 3 && rec.result?.outcome === 'partial',
+        JSON.stringify({ code: rec.code, result: rec.result }),
+      );
+    }
+    {
+      const fx = makeFakeScheduler({ retryTimes: 1, parseFailFirst: true });
+      const rec = await runSched(fx.sched, ['run', 't1']);
+      check(
+        '运行会话解析失败也参与重试',
+        fx.receipts.length === 2 && fx.receipts[0].success === false && String(fx.receipts[0].message).includes('解析失败')
+          && rec.result?.attempt === 2 && rec.result?.outcome === 'partial',
+        JSON.stringify({ receipts: fx.receipts, result: rec.result }),
+      );
+      check('解析失败重试后按 partial 退出码 3', rec.ok === false && rec.code === 3, JSON.stringify({ code: rec.code, m: rec.message }));
+    }
+    {
+      let createCalled = false;
+      const fx = makeFakeScheduler();
+      fx.sched.create = async (payload: any) => { createCalled = true; return { id: 'x', ...payload }; };
+      const bad = await runSched(fx.sched, ['create', '--name', 'once', '--workflow', 'x.rpa.json', '--type', 'once', '--fire-at', '2027/01/01 09:00']);
+      check('schedule --fire-at 非 ISO 被拒绝且不创建任务', bad.ok === false && bad.code === 2 && bad.message.includes('ISO') && !createCalled, bad.message);
+      const good = await runSched(fx.sched, ['create', '--name', 'once', '--workflow', 'x.rpa.json', '--type', 'once', '--fire-at', '2027-01-01T09:00']);
+      check('schedule --fire-at ISO 通过', good.ok === true && createCalled, good.message);
+    }
+  }
+
+  console.log('\n[12] 节点编辑边界 / 变量 upsert 保留 / 输出覆盖保护 / python 参数');
+  {
+    const files = new Map<string, string>();
+    const prevWindow = (globalThis as any).window;
+    let aiOpts: any = null;
+    const aiFlow = {
+      name: 'ai',
+      nodes: [{ id: 'start', type: 'startEnd', position: { x: 0, y: 0 }, data: { label: '开始', activityType: 'start', config: {} } }],
+      edges: [], variables: [], elements: [],
+    };
+    (globalThis as any).window = {
+      electronAPI: {
+        readFile: async (p: string) => { if (!files.has(p)) throw new Error(`ENOENT ${p}`); return files.get(p); },
+        writeFile: async (p: string, content: string) => { files.set(p, content); },
+        fsExists: async (p: string) => ({ exists: files.has(p) }),
+        python: {
+          detect: async () => ({ ok: true, version: '3.12', exePath: 'python.exe' }),
+          listPackages: async () => ({ ok: true, packages: [] }),
+          pipInstall: async (opts: any) => { aiOpts = opts; return { ok: true, installed: [] }; },
+        },
+      },
+      rpaNext: {
+        recorder: {
+          start: async () => ({}),
+          stop: async () => ({ steps: [{ kind: 'text', ts: 1, text: 'hi', window: { title: 'Notepad' } }], eventCount: 1 }),
+        },
+        ai: {
+          generateWorkflow: async (opts: any) => { aiOpts = opts; return { flow: aiFlow, model: 'm', usage: {} }; },
+        },
+      },
+    };
+    const runAction = async (action: string, args: string[], cwd = 'C:\\flows') => {
+      const rec = { ok: false, message: '', result: null as any, code: undefined as number | undefined, prints: [] as string[] };
+      await runCliAction(
+        {
+          print: async (t: string) => { rec.prints.push(t); },
+          log: async () => {},
+          finished: async (ok: boolean, message: string, result: any, _e?: any, _w?: any, code?: number | null) => {
+            rec.ok = ok; rec.message = message; rec.result = result; rec.code = code ?? undefined;
+          },
+        } as any,
+        { action, args, cwd } as any,
+      );
+      return rec;
+    };
+    const mk = (id: string, activityType: string, label: string) => ({
+      id, type: activityType === 'start' ? 'startEnd' : 'base', position: { x: 0, y: 0 },
+      data: { label, activityType, config: {} },
+    });
+
+    try {
+      const edgePath = 'C:\\flows\\edge.rpa.json';
+      const edgeSeed = {
+        name: '边界', variables: [], elements: [],
+        nodes: [
+          mk('start', 'start', '开始'), mk('c', 'flow.condition', '条件'),
+          mk('k1', 'data.setVariable', 'A'), mk('o1', 'data.setVariable', 'B'), mk('e', 'flow.end', '结束'),
+        ],
+        edges: [
+          { id: 'e1', source: 'start', target: 'c', sourceHandle: 'default' },
+          { id: 'e2', source: 'c', target: 'k1', sourceHandle: 'true' },
+          { id: 'e3', source: 'c', target: 'e', sourceHandle: 'done' },
+        ],
+      };
+      files.set(edgePath, JSON.stringify(edgeSeed, null, 2));
+      const edgeDisk = () => JSON.parse(files.get(edgePath) || '{}');
+      const badHandle = await runAction('nodes', ['connect', 'edge.rpa.json', '--from', 'c', '--to', 'o1', '--handle', 'default']);
+      check('条件节点 default 出口被拒绝', badHandle.ok === false && badHandle.code === 2 && badHandle.message.includes('Invalid outlet'), badHandle.message);
+      const dupOutlet = await runAction('nodes', ['connect', 'edge.rpa.json', '--from', 'c', '--to', 'o1', '--handle', 'true']);
+      check('同一出口第二条出边被拒绝', dupOutlet.ok === false && dupOutlet.code === 2 && dupOutlet.message.includes('already connected'), dupOutlet.message);
+      const badParent = await runAction('nodes', ['add', 'edge.rpa.json', '--type', 'data.setVariable', '--label', 'X', '--parent', 'c', '--handle', 'nope']);
+      check('nodes add 插入失败退出码 2', badParent.ok === false && badParent.code === 2, badParent.message);
+      const disableStart = await runAction('nodes', ['disable', 'edge.rpa.json', 'start']);
+      check('开始节点不可禁用', disableStart.ok === false && disableStart.code === 2 && edgeDisk().nodes.find((n: any) => n.id === 'start')?.data?.disabled !== true, disableStart.message);
+
+      const noStartPath = 'C:\\flows\\nostart.rpa.json';
+      files.set(noStartPath, JSON.stringify({ name: '无开始', variables: [], elements: [], nodes: [mk('a', 'data.setVariable', 'A')], edges: [] }, null, 2));
+      const noStart = await runAction('nodes', ['add', 'nostart.rpa.json', '--type', 'data.setVariable', '--label', 'B']);
+      const noStartDisk = JSON.parse(files.get(noStartPath) || '{}');
+      check('无开始节点 add 被拒绝且不生成悬空边', noStart.ok === false && noStart.code === 2 && noStart.message.includes('start node') && !noStartDisk.edges.some((e: any) => e.source === ''), noStart.message);
+
+      const varsPath = 'C:\\flows\\vars.rpa.json';
+      files.set(varsPath, JSON.stringify({
+        name: '变量', variables: [{ name: 'count', type: 'number', defaultValue: 5, description: 'n' }],
+        elements: [], nodes: [mk('start', 'start', '开始')], edges: [],
+      }, null, 2));
+      const upsert = await runAction('vars', ['add', 'vars.rpa.json', '--name', 'count']);
+      const upsertVars = JSON.parse(files.get(varsPath) || '{}').variables;
+      check('vars add upsert 缺省类型/默认值时保留原值', upsert.ok === true && upsertVars[0].type === 'number' && upsertVars[0].defaultValue === 5 && upsertVars[0].description === 'n', JSON.stringify(upsertVars));
+      const upsert2 = await runAction('vars', ['add', 'vars.rpa.json', '--name', 'count', '--default-value', '7']);
+      const upsertVars2 = JSON.parse(files.get(varsPath) || '{}').variables;
+      check('vars add upsert 只改提供的默认值', upsert2.ok === true && upsertVars2[0].type === 'number' && upsertVars2[0].defaultValue === 7, JSON.stringify(upsertVars2));
+
+      const outPath = 'C:\\flows\\out.rpa.json';
+      files.set(outPath, 'ORIGINAL');
+      const recordBlocked = await runAction('record', ['out.rpa.json', '--duration', '0.01']);
+      check('record 目标已存在需 --force', recordBlocked.ok === false && recordBlocked.code === 2 && files.get(outPath) === 'ORIGINAL', recordBlocked.message);
+      const recordOk = await runAction('record', ['out.rpa.json', '--duration', '0.01', '--force']);
+      check('record --force 覆盖目标', recordOk.ok === true && files.get(outPath) !== 'ORIGINAL' && JSON.parse(files.get(outPath) || '{}').nodes?.length > 0, recordOk.message);
+
+      const aiPath = 'C:\\flows\\ai.rpa.json';
+      files.set(aiPath, 'ORIGINAL_AI');
+      const aiBlocked = await runAction('ai', ['generate', 'demo', '--out', 'ai.rpa.json']);
+      check('ai generate --out 目标已存在需 --force', aiBlocked.ok === false && aiBlocked.code === 2 && files.get(aiPath) === 'ORIGINAL_AI', aiBlocked.message);
+      const aiOk = await runAction('ai', ['generate', 'demo', '--out', 'ai.rpa.json', '--force']);
+      check('ai generate --force 覆盖目标', aiOk.ok === true && files.get(aiPath) !== 'ORIGINAL_AI', aiOk.message);
+      aiOpts = null;
+      const aiRepair = await runAction('ai', ['repair', 'ai.rpa.json', 'boom', '--no-inspect', '--force']);
+      check('ai repair 支持 --no-inspect', aiRepair.ok === true && aiOpts?.inspectPage === false, JSON.stringify({ ok: aiRepair.ok, inspect: aiOpts?.inspectPage }));
+
+      const pyReq = await runAction('python', ['install', 'requirements.txt'], '/Users/a/work');
+      check('python install 位置参数 requirements 按 cwd 解析', pyReq.ok === true && aiOpts?.requirements === '/Users/a/work/requirements.txt', JSON.stringify(aiOpts));
+      const pyMirror = await runAction('python', ['install', 'requests', '--mirror', 'tsinghau']);
+      check('python --mirror 拼错被拒绝', pyMirror.ok === false && pyMirror.code === 2 && pyMirror.message.includes('--镜像'), pyMirror.message);
+      const pyEmpty = await runAction('python', ['packages']);
+      check('python packages 空环境成功', pyEmpty.ok === true && pyEmpty.message === '0 个包', JSON.stringify({ ok: pyEmpty.ok, m: pyEmpty.message }));
+    } finally {
+      (globalThis as any).window = prevWindow;
+    }
   }
 
   console.log(`\n结果：${passed} 通过，${failed} 失败`);
