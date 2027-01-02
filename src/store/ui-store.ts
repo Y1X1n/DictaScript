@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import { LogEntry, RunStatus } from '../types';
+import { LogEntry, RunStatus, RunSummary } from '../types';
 import { THEME_STORAGE_KEY, type ThemeName } from '../theme/palette';
 import { loadPref, savePref } from '../utils/prefs';
 
@@ -61,6 +61,8 @@ interface UIState {
   currentRunningNodeId: string | null;
   /** 最近一次运行里每个节点的执行结果，按发生顺序 */
   runResults: NodeRunResult[];
+  /** 最近一次正常 resolve 的运行摘要（用于区分全部成功 / 完成但有失败步骤） */
+  runSummary: RunSummary | null;
 
   // Debugging
   breakpoints: Set<string>;
@@ -96,6 +98,7 @@ interface UIState {
   // Run results
   resetRunResults: () => void;
   recordNodeResult: (result: NodeRunResult) => void;
+  setRunSummary: (summary: RunSummary | null) => void;
 
   // Breakpoints
   toggleBreakpoint: (nodeId: string) => void;
@@ -130,6 +133,7 @@ export const useUIStore = create<UIState>((set) => ({
   logs: [],
   currentRunningNodeId: null,
   runResults: [],
+  runSummary: null,
   breakpoints: new Set<string>(),
   stepMode: false,
   isPaused: false,
@@ -165,6 +169,7 @@ export const useUIStore = create<UIState>((set) => ({
   setCollapsedSteps: (nodeIds) => set({ collapsedSteps: nodeIds }),
 
   setRunStatus: (status) => set({ runStatus: status }),
+  setRunSummary: (summary) => set({ runSummary: summary }),
   addLog: (log) =>
     set((s) => {
       const next = [

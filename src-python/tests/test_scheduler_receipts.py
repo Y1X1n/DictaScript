@@ -185,6 +185,62 @@ class SchedulerReceiptTests(unittest.TestCase):
             self.assertFalse(self.sched.finish_run(run_ids[0], False, f"{secret}-0")["success"])
             self.assertEqual(self.sched.finish_run(run_ids[-1], False, f"{secret}-{limit + 1}"), {"success": True})
 
+    def test_partial_outcome_keeps_summary_and_retries_by_task_policy(self) -> None:
+        task = self.sched.create(self._task(name="部分失败重试", retryTimes=1, retryIntervalSeconds=30))
+        tid = task["id"]
+        self.assertTrue(self.sched.run_now(tid)["success"])
+        run_id = self._run_events()[-1]["runId"]
+        message = "完成但有 2 步失败：复制文件：权限不足；写入日志 ×2：磁盘已满"
+        steps = [
+            {"nodeId": "copy", "label": "复制文件", "activityType": "file.copy", "error": "权限不足", "count": 1},
+            {"nodeId": "log", "label": "写入日志", "activityType": "system.log", "error": "磁盘已满", "count": 2},
+            {"nodeId": "bad", "label": "x" * 300, "error": "y" * 800, "count": 0},
+            "not-a-dict",
+        ]
+        t0 = time.time()
+        res = self.sched.finish_run(run_id, False, message, now=t0, outcome="partial", failed_steps=steps)
+        self.assertTrue(res["success"])
+        snap = self._snapshot(tid)
+        self.assertIn(tid, snap["pendingRetries"])
+        self.assertEqual(snap["consecutiveFailures"], 1)
+        last = snap["lastRun"]
+        self.assertFalse(last["success"])
+        self.assertEqual(last["outcome"], "partial")
+        self.assertEqual(last["message"], message)
+        self.assertEqual([s["nodeId"] for s in last["failedSteps"]], ["copy", "log", "bad"])
+        self.assertEqual(last["failedSteps"][1]["count"], 2)
+        self.assertEqual(len(last["failedSteps"][2]["label"]), 200)
+        self.assertEqual(len(last["failedSteps"][2]["error"]), 500)
+        self.assertEqual(last["failedSteps"][2]["count"], 1)
+        self.assertEqual(snap["runs"][0]["outcome"], "partial")
+        self.assertEqual(len(snap["runs"][0]["failedSteps"]), 3)
+        log_text = snap["logFiles"][0][1]
+        self.assertIn("结果: 完成但有失败步骤 | " + message, log_text)
+        self.assertIn("自动重试", log_text)
+        workflow_logs = [e["data"]["message"] for e in snap["events"] if e.get("type") == "workflow-log"]
+        self.assertTrue(any("完成但有失败步骤" in m for m in workflow_logs), workflow_logs)
+
+        # 同值补发仍幂等；换了 outcome / 摘要内容则拒绝
+        again = self.sched.finish_run(run_id, False, message, now=t0 + 120, outcome="partial", failed_steps=steps)
+        self.assertEqual(again, {"success": True})
+        self.assertEqual(self._snapshot(tid), snap)
+        conflict = self.sched.finish_run(run_id, False, message, now=t0 + 121, outcome="failed")
+        self.assertFalse(conflict["success"])
+
+    def test_partial_without_retry_config_does_not_schedule_retry(self) -> None:
+        task = self.sched.create(self._task(name="部分失败不重试", retryTimes=0))
+        tid = task["id"]
+        self.assertTrue(self.sched.run_now(tid)["success"])
+        run_id = self._run_events()[-1]["runId"]
+        self.assertTrue(self.sched.finish_run(
+            run_id, False, "完成但有 1 步失败：写日志：失败", outcome="partial",
+            failed_steps=[{"nodeId": "log", "label": "写日志", "error": "失败", "count": 1}],
+        )["success"])
+        snap = self._snapshot(tid)
+        self.assertNotIn(tid, snap["pendingRetries"])
+        self.assertEqual(snap["consecutiveFailures"], 1)
+        self.assertEqual(snap["lastRun"]["outcome"], "partial")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

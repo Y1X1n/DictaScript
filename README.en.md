@@ -82,7 +82,7 @@ Mapping to GUI features:
 
 ## Automation platform
 
-- Visual flow authoring: canvas and list editing (marquee selection on the canvas; Ctrl/⌘ multi-select and batch delete in the list), variables, conditions/loops, breakpoints and step-by-step execution, run logs, and an output panel.
+- Visual flow authoring: canvas and list editing (marquee selection on the canvas; Ctrl/⌘ multi-select and batch delete in the list), variables, conditions/loops, breakpoints and step-by-step execution, run logs, and an output panel. Run results distinguish full success from "completed with failed steps" and include a failed-step summary; scheduled tasks follow their retry settings, and the robot runner exits with code 2 for partial completion (0 success, 1 failure, 130 cancelled).
 - Desktop automation: Windows UI Automation (UIA) controls, global desktop recording, window control, keyboard and mouse input.
 - Browser automation: Playwright drives built-in or external Edge/Chrome, reuses login sessions, and supports in-page element picking.
 - Built-in components: files, processes, Python, notifications, screenshots, email, databases, Office/PDF, scheduled tasks, and more.

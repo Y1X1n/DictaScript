@@ -867,6 +867,62 @@ try {
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });
+
+  await test('流程完成但有失败步骤：继续执行后续步骤，编辑器显示部分失败与失败步骤摘要', async () => {
+    const { page, errors } = await openApp();
+    try {
+      const result = await page.evaluate(async () => {
+        const wf = await import('/src/store/workflow-store.ts');
+        const ui = await import('/src/store/ui-store.ts');
+        const router = await import('/src/engines/executors/activity-router.ts');
+        const runner = await import('/src/components/Runner/run-flow.ts');
+        router.registerExecutor('test.partialFail', async () => ({ success: false, error: '复制源文件失败' }));
+        router.registerExecutor('test.afterOk', async () => ({ success: true }));
+        const node = (id, type, label) => ({
+          id, type: 'base', position: { x: 200, y: 100 },
+          data: { label, activityType: type, config: {} },
+        });
+        const start = {
+          id: 'start', type: 'startEnd', position: { x: 200, y: 0 },
+          data: { label: '开始', activityType: 'start', config: {} },
+        };
+        const st = wf.useWorkflowStore.getState();
+        st.setNodes([start, node('bad', 'test.partialFail', '复制文件'), node('good', 'test.afterOk', '写日志')]);
+        st.setEdges([
+          { id: 'e1', source: 'start', target: 'bad' },
+          { id: 'e2', source: 'bad', target: 'good' },
+        ]);
+        wf.useWorkflowStore.setState({ selectedNodeId: null, history: [], historyIndex: -1, redoStack: [] });
+        ui.useUIStore.setState({ runStatus: 'idle', runSummary: null, runResults: [], logs: [] });
+        await runner.runFlow({});
+        const s = ui.useUIStore.getState();
+        return {
+          runStatus: s.runStatus,
+          summary: s.runSummary,
+          results: s.runResults.map((r) => ({ id: r.nodeId, status: r.status })),
+          logs: s.logs.map((l) => l.message),
+          runDone: document.querySelector('.app-bottom__head')?.innerText || '',
+          statusPill: document.querySelector('.rpa-status-pill')?.innerText || '',
+        };
+      });
+      assert.equal(result.runStatus, 'partial', `流程状态应为 partial：${JSON.stringify(result)}`);
+      assert.equal(result.summary?.outcome, 'partial');
+      assert.equal(result.summary?.failedSteps?.length, 1);
+      const failed = result.summary.failedSteps[0];
+      assert.equal(failed.nodeId, 'bad');
+      assert.equal(failed.label, '复制文件');
+      assert.equal(failed.error, '复制源文件失败');
+      assert.equal(failed.count, 1);
+      const statusById = Object.fromEntries(result.results.map((r) => [r.id, r.status]));
+      assert.equal(statusById.bad, 'error');
+      assert.equal(statusById.good, 'ok', '默认失败后继续：后续步骤仍应执行');
+      assert.ok(result.logs.some((m) => m.includes('流程运行完成，但有 1 个步骤失败') && m.includes('复制文件')),
+        `聚合日志缺少失败步骤摘要：${JSON.stringify(result.logs)}`);
+      assert.ok(result.runDone.includes('完成但有 1 步失败'), `运行完成提示缺失：${result.runDone}`);
+      assert.ok(result.statusPill.includes('完成但有失败'), `状态栏未显示部分失败：${result.statusPill}`);
+      assert.deepEqual(errors, []);
+    } finally { await page.close(); }
+  });
 } finally {
   try { await browser?.close(); } catch { /* ignore */ }
   await server.close();

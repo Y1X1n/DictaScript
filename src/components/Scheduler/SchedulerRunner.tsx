@@ -7,6 +7,8 @@
  */
 import React, { useEffect, useRef } from 'react';
 import { WorkflowEngine } from '../../engines/execution-engine';
+import type { FailedStep, SchedulerRunOutcome } from '../../types';
+import { runSummaryMessage } from '../../utils/run-summary';
 
 interface RunEvent {
   runId: string;
@@ -20,6 +22,8 @@ interface RunEvent {
 interface RunOutcome {
   success: boolean;
   message: string;
+  outcome: SchedulerRunOutcome;
+  failedSteps?: FailedStep[];
 }
 
 const errorMessage = (err: any): string => (
@@ -47,15 +51,22 @@ const SchedulerRunner: React.FC = () => {
     // 后端明确返回 {success:false} 时只做诊断，绝不反转成功/失败或换值重发。
     const deliverReceipt = async (runId: string, outcome: RunOutcome) => {
       if (typeof api.runFinished !== 'function') return;
+      const resultText = outcome.outcome === 'partial' ? '完成但有失败'
+        : outcome.outcome === 'cancelled' ? '已取消'
+          : outcome.success ? '成功' : '失败';
       for (let attempt = 0; attempt < 2; attempt++) {
         let receipt: any;
         try {
-          receipt = await api.runFinished(runId, outcome.success, outcome.message);
+          receipt = outcome.outcome === 'partial'
+            ? await api.runFinished(runId, outcome.success, outcome.message, {
+              outcome: 'partial', failedSteps: outcome.failedSteps || [],
+            })
+            : await api.runFinished(runId, outcome.success, outcome.message);
         } catch (err: any) {
           if (attempt === 0) continue; // 同值补发一次
           console.warn(
             `[SchedulerRunner] 运行 ${runId} 收尾回执发送失败（已同值重试一次，`
-            + `结果=${outcome.success ? '成功' : '失败'}）: ${errorMessage(err)}`,
+            + `结果=${resultText}）: ${errorMessage(err)}`,
           );
           return;
         }
@@ -63,7 +74,7 @@ const SchedulerRunner: React.FC = () => {
           const detail = receipt.error ?? receipt.message ?? '未知原因';
           console.warn(
             `[SchedulerRunner] 运行 ${runId} 收尾回执被后端明确拒绝（`
-            + `结果=${outcome.success ? '成功' : '失败'}）: ${String(detail)}`,
+            + `结果=${resultText}）: ${String(detail)}`,
           );
         }
         return;
@@ -76,7 +87,7 @@ const SchedulerRunner: React.FC = () => {
       try {
         source = await api.runSource(ev.runId);
       } catch (err: any) {
-        return { success: false, message: `运行器异常: ${errorMessage(err)}` };
+        return { success: false, message: `运行器异常: ${errorMessage(err)}`, outcome: 'failed' };
       }
       if (!source) return null; // 会话已结束（例如被强制超时收尾），不再重复收尾
 
@@ -86,26 +97,37 @@ const SchedulerRunner: React.FC = () => {
       } catch (err: any) {
         const message = `流程文件解析失败: ${errorMessage(err)}`;
         writeLog(ev.runId, `[error] ${message}`);
-        return { success: false, message };
+        return { success: false, message, outcome: 'failed' };
       }
 
       const engine = new WorkflowEngine();
       try {
         engine.load(flow.nodes || [], flow.edges || [], flow.variables || [], flow.elements || []);
       } catch (err: any) {
-        return { success: false, message: `运行器异常: ${errorMessage(err)}` };
+        return { success: false, message: `运行器异常: ${errorMessage(err)}`, outcome: 'failed' };
       }
       try {
-        await engine.run({
+        const summary = await engine.run({
           onLog: (level, message) => {
             writeLog(ev.runId, `[${level}] ${message}`);
           },
         });
-        return { success: true, message: '运行成功' };
+        if (engine.wasStopped() || summary.outcome === 'stopped') {
+          return { success: false, message: '用户主动停止', outcome: 'cancelled' };
+        }
+        if (summary.failedSteps.length > 0) {
+          return {
+            success: false,
+            message: runSummaryMessage(summary),
+            outcome: 'partial',
+            failedSteps: summary.failedSteps,
+          };
+        }
+        return { success: true, message: '运行成功', outcome: 'success' };
       } catch (err: any) {
         const message = `运行失败: ${errorMessage(err)}`;
         writeLog(ev.runId, `[error] ${message}`);
-        return { success: false, message };
+        return { success: false, message, outcome: 'failed' };
       }
     };
 

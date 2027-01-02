@@ -614,14 +614,16 @@ const Toolbar: React.FC = () => {
   const statusColor = runStatus === 'running' ? 'var(--accent-text)'
     : runStatus === 'paused' ? 'var(--warn-text)'
       : runStatus === 'error' ? 'var(--err-text)'
-        : runStatus === 'completed' ? 'var(--ok-text)'
-          : 'var(--text-3)';
+        : runStatus === 'partial' ? 'var(--warn-text)'
+          : runStatus === 'completed' ? 'var(--ok-text)'
+            : 'var(--text-3)';
   const statusText = runStatus === 'idle' ? '就绪'
     : runStatus === 'running' ? '运行中'
       : runStatus === 'paused' ? '已暂停'
         : runStatus === 'error' ? '运行出错'
-          : runStatus === 'completed' ? '已完成'
-            : '已停止';
+          : runStatus === 'partial' ? '完成但有失败'
+            : runStatus === 'completed' ? '已完成'
+              : '已停止';
 
   const isRunning = runStatus === 'running' || runStatus === 'paused';
 

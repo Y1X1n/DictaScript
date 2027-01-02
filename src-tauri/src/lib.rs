@@ -68,6 +68,8 @@ struct FinishedOpts {
     message: String,
     #[serde(default)]
     cancelled: bool,
+    #[serde(default)]
+    partial: bool,
 }
 
 #[derive(serde::Deserialize)]
@@ -226,20 +228,35 @@ fn robot_finished(app: AppHandle, opts: FinishedOpts) -> Result<(), String> {
     };
     if opts.cancelled {
         append_robot_log(&format!("[robot] 运行已停止{}", if opts.message.is_empty() { String::new() } else { format!("：{}", opts.message) }));
+    } else if opts.partial {
+        let message = if opts.message.is_empty() { "完成但有失败步骤".to_string() } else { opts.message.clone() };
+        append_robot_log(&format!("[robot] {message}"));
     } else if opts.success {
         append_robot_log(&format!("[robot] 运行成功{}", if opts.message.is_empty() { String::new() } else { format!("：{}", opts.message) }));
     } else {
         append_robot_log(&format!("[robot] 运行失败：{}", if opts.message.is_empty() { "未知错误".to_string() } else { opts.message }));
     }
     if auto_close {
-        // 130 与常见的 SIGINT 退出约定一致：既区别于普通失败，也绝不能被脚本当作成功。
-        let code = if opts.cancelled { 130 } else if opts.success { 0 } else { 1 };
+        // 0=全部成功，2=完成但有失败步骤，1=失败，130=用户取消（与常见 SIGINT 约定一致）。
+        let code = robot_exit_code(opts.success, opts.cancelled, opts.partial);
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(700));
             app.exit(code);
         });
     }
     Ok(())
+}
+
+fn robot_exit_code(success: bool, cancelled: bool, partial: bool) -> i32 {
+    if cancelled {
+        130
+    } else if partial {
+        2
+    } else if success {
+        0
+    } else {
+        1
+    }
 }
 
 #[tauri::command]
@@ -623,5 +640,14 @@ mod tests {
         let reveal = |target: &str| reveal_path(RevealOpts { target: target.to_string() });
         assert_eq!(reveal("  "), Ok(false));
         assert_eq!(reveal("/definitely/not/here/dictascript"), Ok(false));
+    }
+
+    #[test]
+    fn robot_exit_codes_distinguish_partial_failure_and_cancel() {
+        assert_eq!(robot_exit_code(true, false, false), 0);
+        assert_eq!(robot_exit_code(false, false, false), 1);
+        assert_eq!(robot_exit_code(false, false, true), 2);
+        assert_eq!(robot_exit_code(false, true, false), 130);
+        assert_eq!(robot_exit_code(true, true, true), 130);
     }
 }

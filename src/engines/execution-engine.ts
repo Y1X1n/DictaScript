@@ -1,9 +1,10 @@
 import { Node, Edge } from '@xyflow/react';
-import { PageObject, RpaElement, Variable } from '../types';
+import { FailedStep, PageObject, RpaElement, RunSummary, Variable } from '../types';
 import { executeActivity, ExecutionContext } from './executors/activity-router';
 import { MouseReleaseError } from '../utils/desktop-drag';
 import { resolvePath, formatValue, getVariableBindings } from '../utils/expression-parser';
 import { parseForCount, parseWaitMs } from '../utils/flow-params';
+import { formatFailedSteps } from '../utils/run-summary';
 
 export interface EngineOptions {
   onNodeStart?: (nodeId: string) => void;
@@ -85,6 +86,8 @@ export class WorkflowEngine {
   private pauseAnnounced = false;
   private options: EngineOptions = {};
   private stopRequested = false;
+  /** 本次运行里返回 success:false 且没有 failOnError 抛出的未处理失败步骤。 */
+  private failedSteps = new Map<string, FailedStep>();
   /** 本次运行里「流程结束」执行过几次：条件 / 异常处理用它判断分支里有没有放「流程结束」 */
   private endHits = 0;
 
@@ -183,7 +186,7 @@ export class WorkflowEngine {
     return result;
   }
 
-  async run(options: EngineOptions = {}) {
+  async run(options: EngineOptions = {}): Promise<RunSummary> {
     if (!this.plan) {
       throw new Error('No workflow loaded. Call load() first.');
     }
@@ -203,6 +206,7 @@ export class WorkflowEngine {
     this.options = options;
     this.abortController = new AbortController();
     this.stopRequested = false;
+    this.failedSteps.clear();
     this.endHits = 0;
     this.isPaused = false;
     // 每次执行都从「没有网页对象」开始：上一次运行留下的页面不得影响这一次
@@ -243,7 +247,12 @@ export class WorkflowEngine {
 
       if (!this.stopRequested) {
         const elapsed = ((Date.now() - startTime) / 1000).toFixed(1);
-        options.onLog?.('success', `✅ 流程运行完成 (${elapsed}s)`);
+        const failed = [...this.failedSteps.values()];
+        if (failed.length > 0) {
+          options.onLog?.('warn', `⚠️ 流程运行完成，但有 ${failed.length} 个步骤失败：${formatFailedSteps(failed)}（${elapsed}s）`);
+        } else {
+          options.onLog?.('success', `✅ 流程运行完成 (${elapsed}s)`);
+        }
       }
     } catch (err: any) {
       if (err.message === 'STOP_REQUESTED') {
@@ -259,6 +268,33 @@ export class WorkflowEngine {
         throw err;
       }
     }
+    return this.buildRunSummary();
+  }
+
+  /** 汇总本次运行的终态；调用方在正常 resolve 后读取。抛错的中止由调用方按失败处理。 */
+  private buildRunSummary(): RunSummary {
+    const failedSteps = [...this.failedSteps.values()].map((step) => ({ ...step }));
+    return {
+      outcome: this.stopRequested ? 'stopped' : failedSteps.length > 0 ? 'partial' : 'success',
+      failedSteps,
+    };
+  }
+
+  private recordStepFailure(node: ExecutableNode, error: unknown): void {
+    const message = String(error ?? '').replace(/\s+/g, ' ').trim().slice(0, 500) || '步骤返回失败';
+    const prior = this.failedSteps.get(node.id);
+    if (prior) {
+      prior.count += 1;
+      prior.error = message;
+      return;
+    }
+    this.failedSteps.set(node.id, {
+      nodeId: node.id,
+      label: node.label || node.id,
+      activityType: node.activityType,
+      error: message,
+      count: 1,
+    });
   }
 
   private async executeFromNode(
@@ -347,6 +383,11 @@ export class WorkflowEngine {
           && (result as any).success === false) {
         const err = (result as any).error ? `：${String((result as any).error).slice(0, 200)}` : '';
         throw new Error(`步骤失败（failOnError）：${exeNode.label}${err}`);
+      }
+      // 默认允许继续执行：返回值失败不会抛错，因此这里记录为“未处理失败”，
+      // 由 run() 返回摘要，供编辑器 / 定时任务 / 机器人区分“全部成功”和“完成但有失败步骤”。
+      if (result && typeof result === 'object' && (result as any).success === false) {
+        this.recordStepFailure(exeNode, (result as any).error || (result as any).message);
       }
       
       // Store outputs in variables

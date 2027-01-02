@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { Tooltip } from 'antd';
 import {
   RightOutlined, LeftOutlined, UpOutlined, DownOutlined, AppstoreOutlined, AimOutlined,
-  SettingOutlined, CameraOutlined, CheckCircleFilled, BranchesOutlined,
+  SettingOutlined, CameraOutlined, CheckCircleFilled, WarningFilled, BranchesOutlined,
   ProfileOutlined, DatabaseOutlined, ExportOutlined,
 } from '@ant-design/icons';
 import Toolbar from './Toolbar';
@@ -18,6 +18,7 @@ import { useFlowCommands } from './use-flow-commands';
 import { useUIStore } from '../../store/ui-store';
 import { useWorkflowStore } from '../../store/workflow-store';
 import { APP_LABEL } from '../../version';
+import { formatFailedStepsDetail } from '../../utils/run-summary';
 
 /**
  * 编辑器主界面：
@@ -86,14 +87,16 @@ const MainLayout: React.FC = () => {
   const statusColor = runStatus === 'running' ? 'var(--accent)'
     : runStatus === 'paused' ? 'var(--warn-text)'
       : runStatus === 'error' ? 'var(--err-text)'
-        : runStatus === 'completed' ? 'var(--ok-text)'
-          : 'var(--text-3)';
+        : runStatus === 'partial' ? 'var(--warn-text)'
+          : runStatus === 'completed' ? 'var(--ok-text)'
+            : 'var(--text-3)';
   const statusText = runStatus === 'idle' ? '空闲'
     : runStatus === 'running' ? '运行中'
       : runStatus === 'paused' ? '已暂停'
         : runStatus === 'error' ? '出错'
-          : runStatus === 'completed' ? '已完成'
-            : '已停止';
+          : runStatus === 'partial' ? '完成但有失败'
+            : runStatus === 'completed' ? '已完成'
+              : '已停止';
 
   const bottomTabs = <BottomPanelTabs />;
 
@@ -283,13 +286,29 @@ const BottomPanelTabs: React.FC = () => {
 /** 「运行完成」小提示：跑完那一瞬间在页签右边亮一下，用户不用去翻日志 */
 const RunDone: React.FC = () => {
   const runStatus = useUIStore(s => s.runStatus);
+  const runSummary = useUIStore(s => s.runSummary);
   const runResults = useUIStore(s => s.runResults);
-  if (runStatus !== 'completed') return null;
-  const failed = runResults.filter(r => r.status === 'error').length;
+  if (runStatus !== 'completed' && runStatus !== 'partial') return null;
+  const summaryFailed = runSummary?.failedSteps ?? [];
+  const resultFailed = runResults.filter(r => r.status === 'error');
+  // 最终摘要以引擎结果为准；没有摘要的旧状态 / 只在 partial 下回退到节点结果。
+  const failed = summaryFailed.length > 0 ? summaryFailed.length : (runStatus === 'partial' ? resultFailed.length : 0);
+  if (failed === 0 && runStatus === 'completed') {
+    return (
+      <span className="flex items-center gap-1 ml-2" style={{ color: 'var(--ok-text)', fontSize: 12 }}>
+        <CheckCircleFilled /> 运行完成
+      </span>
+    );
+  }
+  const detail = summaryFailed.length > 0
+    ? formatFailedStepsDetail(summaryFailed)
+    : resultFailed.map(r => `• ${r.label}${r.error ? `：${r.error}` : ''}`).join('\n');
   return (
-    <span className="flex items-center gap-1 ml-2" style={{ color: failed > 0 ? 'var(--err-text)' : 'var(--ok-text)', fontSize: 12 }}>
-      {failed > 0 ? `${failed} 步出错` : <><CheckCircleFilled /> 运行完成</>}
-    </span>
+    <Tooltip title={<div style={{ whiteSpace: 'pre-wrap' }}>{detail || '有步骤失败'}</div>}>
+      <span className="flex items-center gap-1 ml-2" style={{ color: 'var(--warn-text)', fontSize: 12 }}>
+        <WarningFilled /> {failed > 0 ? `完成但有 ${failed} 步失败` : '完成但有失败'}
+      </span>
+    </Tooltip>
   );
 };
 

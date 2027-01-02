@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Modal, Button, Input, Select, InputNumber, Switch, DatePicker, TimePicker, message, Tooltip, Empty, Popconfirm } from 'antd';
 import { PlusOutlined, DeleteOutlined, EditOutlined, CaretRightOutlined, FolderOpenOutlined, FileTextOutlined } from '@ant-design/icons';
 import dayjs, { Dayjs } from 'dayjs';
-import { ScheduleTask, ScheduleRunRecord } from '../../types';
+import { ScheduleTask, ScheduleRunRecord, SchedulerRunOutcome } from '../../types';
 
 const typeLabels: Record<string, string> = {
   daily: '每天', weekly: '每周', interval: '每隔N分钟', once: '仅一次', cron: 'Cron表达式',
@@ -53,6 +53,22 @@ const errorText = (err: any, fallback = '未知错误'): string => {
   if (msg) return msg;
   const code = err && typeof err.code === 'string' ? err.code.trim() : '';
   return code || fallback;
+};
+const runOutcomeOf = (run?: { success?: boolean; outcome?: SchedulerRunOutcome }): SchedulerRunOutcome | 'running' => {
+  if (run?.outcome) return run.outcome;
+  if (run?.success === undefined) return 'running';
+  return run.success ? 'success' : 'failed';
+};
+const runOutcomeColor = (outcome: SchedulerRunOutcome | 'running') => {
+  if (outcome === 'success') return '#52c41a';
+  if (outcome === 'partial' || outcome === 'cancelled' || outcome === 'running') return '#faad14';
+  return '#ff4d4f';
+};
+const runOutcomeIcon = (outcome: SchedulerRunOutcome | 'running') => {
+  if (outcome === 'running') return '●';
+  if (outcome === 'success') return '✓';
+  if (outcome === 'partial') return '⚠';
+  return '✗';
 };
 
 interface SchedulerModalProps {
@@ -280,12 +296,15 @@ const SchedulerModal: React.FC<SchedulerModalProps> = ({ open, onClose }) => {
                     </div>
                     <div className="text-xs truncate" style={{ color: 'var(--text-4)' }} title={t.workflowPath}>
                       📄 {t.workflowPath.split(/[\\/]/).pop()}
-                      {t.lastRun && (
-                        <span style={{ color: t.lastRun.success ? '#52c41a' : '#ff4d4f' }}>
-                          {'  '}· 上次: {fmtTime(t.lastRun.at)} {t.lastRun.success ? '✓' : `✗ ${t.lastRun.message}`}
-                          {(t.lastRun.totalAttempts || 1) > 1 ? `（第 ${t.lastRun.attempt}/${t.lastRun.totalAttempts} 次尝试）` : ''}
-                        </span>
-                      )}
+                      {t.lastRun && (() => {
+                        const outcome = runOutcomeOf(t.lastRun);
+                        return (
+                          <span style={{ color: runOutcomeColor(outcome) }} title={t.lastRun.message}>
+                            {'  '}· 上次: {fmtTime(t.lastRun.at)} {outcome === 'success' ? '✓' : `${runOutcomeIcon(outcome)} ${t.lastRun.message}`}
+                            {(t.lastRun.totalAttempts || 1) > 1 ? `（第 ${t.lastRun.attempt}/${t.lastRun.totalAttempts} 次尝试）` : ''}
+                          </span>
+                        );
+                      })()}
                     </div>
                   </div>
                   <Tooltip title="运行日志"><Button type="text" size="small" icon={<FileTextOutlined />} style={{ color: '#faad14' }} onClick={() => openLogs(t)} /></Tooltip>
@@ -318,7 +337,9 @@ const SchedulerModal: React.FC<SchedulerModalProps> = ({ open, onClose }) => {
               <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={<span style={{ color: 'var(--text-4)', fontSize: 12 }}>还没有运行记录。跑一次（定时触发或点「立即运行」）就会在这里留档。</span>} />
             ) : (
               <div className="flex flex-col gap-1">
-                {runs.map(r => (
+                {runs.map(r => {
+                  const outcome = runOutcomeOf(r);
+                  return (
                   <div
                     key={r.file}
                     className="flex items-center gap-2 px-2 py-1 cursor-pointer"
@@ -326,8 +347,8 @@ const SchedulerModal: React.FC<SchedulerModalProps> = ({ open, onClose }) => {
                     onClick={() => openRunFile(r.file)}
                     title={r.file}
                   >
-                    <span style={{ color: r.success === undefined ? '#faad14' : r.success ? '#52c41a' : '#ff4d4f' }}>
-                      {r.success === undefined ? '●' : r.success ? '✓' : '✗'}
+                    <span style={{ color: runOutcomeColor(outcome) }}>
+                      {runOutcomeIcon(outcome)}
                     </span>
                     <span className="text-xs" style={{ color: 'var(--text-1)' }}>{fmtTime(r.startedAt)}</span>
                     {r.totalAttempts > 1 && (
@@ -338,7 +359,8 @@ const SchedulerModal: React.FC<SchedulerModalProps> = ({ open, onClose }) => {
                     </span>
                     <span className="text-xs" style={{ color: 'var(--text-4)' }}>{runSeconds(r)}</span>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
             {viewRun && (

@@ -175,7 +175,22 @@ export interface Variable {
 }
 
 // Runtime types
-export type RunStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'error' | 'completed';
+export type RunStatus = 'idle' | 'running' | 'paused' | 'stopped' | 'error' | 'completed' | 'partial';
+
+/** 一次运行里未处理失败的步骤摘要（步骤在循环里多次失败时合并为一条并计数）。 */
+export interface FailedStep {
+  nodeId: string;
+  label: string;
+  activityType: string;
+  error: string;
+  count: number;
+}
+
+/** 引擎一次运行的结果摘要：完成但有失败步骤时 outcome 为 partial。 */
+export interface RunSummary {
+  outcome: 'success' | 'partial' | 'stopped';
+  failedSteps: FailedStep[];
+}
 
 export interface LogEntry {
   id: string;
@@ -209,6 +224,9 @@ export interface ScheduleTask {
     at: string;
     success: boolean;
     message: string;
+    /** success 无法表达“完成但有失败步骤”时用 outcome 区分；旧数据没有该字段。 */
+    outcome?: SchedulerRunOutcome;
+    failedSteps?: FailedStep[];
     attempt?: number;
     totalAttempts?: number;
     durationMs?: number;
@@ -218,6 +236,9 @@ export interface ScheduleTask {
   createdAt: string;
 }
 
+/** 定时任务终态：partial 表示流程跑完但存在未处理失败步骤（仍按失败参与重试/连续失败统计）。 */
+export type SchedulerRunOutcome = 'success' | 'partial' | 'failed' | 'cancelled';
+
 /** 定时任务的一次运行记录（含重试的每一次尝试）；正文在日志文件里 */
 export interface ScheduleRunRecord {
   file: string;
@@ -225,6 +246,8 @@ export interface ScheduleRunRecord {
   endedAt?: string;
   success?: boolean;
   message?: string;
+  outcome?: SchedulerRunOutcome;
+  failedSteps?: FailedStep[];
   attempt: number;
   totalAttempts: number;
 }

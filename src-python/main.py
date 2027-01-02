@@ -1333,9 +1333,10 @@ def scheduler_run_log(run_id: str, line: str) -> bool:
 
 
 @app.command("scheduler.runFinished")
-def scheduler_run_finished(run_id: str, success: bool, message: str = "") -> dict:
+def scheduler_run_finished(run_id: str, success: bool, message: str = "", outcome: str = "",
+                           failed_steps: list | None = None) -> dict:
     try:
-        return _sched().finish_run(run_id, success, message)
+        return _sched().finish_run(run_id, success, message, outcome=outcome or None, failed_steps=failed_steps)
     except Exception as exc:
         raise _err(exc)
 

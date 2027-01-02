@@ -25,6 +25,12 @@ const makeFlow = (nodes, edges) => ({
 
 const okFlow = makeFlow([node('log', 'system.log', { message: 'TICK_OK' })], []);
 const failFlow = makeFlow([node('boom', 'test.boom', { failOnError: true })], []);
+// test.partialFail 没有注册执行器：executeActivity 返回 success:false（不抛错），
+// 默认“失败后继续”的语义会继续执行 after，并由引擎汇总成 partial。
+const partialFlow = makeFlow([
+  node('partialBad', 'test.partialFail', {}),
+  node('after', 'system.log', { message: 'AFTER_PARTIAL' }),
+], [edge('partialBad', 'after')]);
 const sourceOf = (flow) => ({ workflowJson: JSON.stringify(flow) });
 
 const server = await createServer({
@@ -159,8 +165,10 @@ try {
           if (b === 'reject') return Promise.reject(new Error('log transport down'));
           return Promise.resolve({ success: true });
         },
-        runFinished(runId, success, message) {
-          T.finishes.push({ runId, success: !!success, message: String(message) });
+        runFinished(runId, success, message, details) {
+          const record = { runId, success: !!success, message: String(message) };
+          if (details !== undefined) record.details = JSON.parse(JSON.stringify(details));
+          T.finishes.push(record);
           const b = behavior(T.finishBehaviors, runId);
           if (b === 'throw') throw new Error('receipt transport down');
           if (b === 'reject') return Promise.reject(new Error('receipt transport down'));
@@ -224,6 +232,25 @@ try {
     const s = await snapshot();
     assert.deepEqual(s.finishes, [{ runId: 'ok', success: true, message: '运行成功' }]);
     assert.ok(s.logs.some((l) => l.runId === 'ok' && l.line.includes('TICK_OK')), JSON.stringify(s.logs));
+    assert.deepEqual(s.unhandled, []);
+  });
+
+  await test('完成但有失败步骤：按部分失败上报，带失败步骤摘要并触发重试口径', async () => {
+    await configure({ sources: { partial: sourceOf(partialFlow) } });
+    await emit('partial');
+    await waitForFinishes(1, '部分失败回执');
+    const s = await snapshot();
+    assert.equal(s.finishes.length, 1);
+    const f = s.finishes[0];
+    assert.equal(f.runId, 'partial');
+    assert.equal(f.success, false);
+    assert.match(f.message, /完成但有 1 步失败/);
+    assert.match(f.message, /partialBad/);
+    assert.equal(f.details?.outcome, 'partial');
+    assert.equal(f.details?.failedSteps?.length, 1);
+    assert.equal(f.details.failedSteps[0].nodeId, 'partialBad');
+    assert.ok(s.logs.some((l) => l.runId === 'partial' && /流程运行完成，但有 1 个步骤失败/.test(l.line)), JSON.stringify(s.logs));
+    assert.ok(s.logs.some((l) => l.runId === 'partial' && l.line.includes('AFTER_PARTIAL')), JSON.stringify(s.logs));
     assert.deepEqual(s.unhandled, []);
   });
 

@@ -38,6 +38,7 @@ export async function runFlow(opts: { startNodeId?: string; onlyNodeId?: string 
   ui.setRunStatus('running');
   ui.setCurrentRunningNodeId(null);
   ui.resetRunResults();
+  ui.setRunSummary(null);
 
   const freshState = useWorkflowStore.getState();
   const freshNodes = freshState.nodes;
@@ -109,7 +110,7 @@ export async function runFlow(opts: { startNodeId?: string; onlyNodeId?: string 
   );
 
   try {
-    await engine.run({
+    const summary = await engine.run({
       startNodeId: opts.startNodeId,
       onlyNodeId: opts.onlyNodeId,
       disabledNodeIds: disabledSet,
@@ -209,9 +210,15 @@ export async function runFlow(opts: { startNodeId?: string; onlyNodeId?: string 
     if (current !== engine) return;
     // engine.run() 内部会接住 STOP_REQUESTED 后正常 resolve。不能在这里无条件
     // 设成 completed，否则用户刚点停止，状态先变「已完成」再变「就绪」。
-    if (engine.wasStopped()) {
+    if (engine.wasStopped() || summary.outcome === 'stopped') {
+      useUIStore.getState().setRunSummary(null);
       useUIStore.getState().setRunStatus('stopped');
+    } else if (summary.failedSteps.length > 0) {
+      useUIStore.getState().setRunSummary(summary);
+      useUIStore.getState().setRunStatus('partial');
+      setTimeout(() => { if (!current) useUIStore.getState().setCurrentRunningNodeId(null); }, 500);
     } else {
+      useUIStore.getState().setRunSummary(summary);
       useUIStore.getState().setRunStatus('completed');
       setTimeout(() => { if (!current) useUIStore.getState().setCurrentRunningNodeId(null); }, 500);
     }
@@ -221,6 +228,7 @@ export async function runFlow(opts: { startNodeId?: string; onlyNodeId?: string 
     if (err.message !== 'STOP_REQUESTED' && err.message !== 'PAUSE_REQUESTED') {
       if (current !== engine) return;
       live.addLog({ level: 'error', message: `❌ 运行失败: ${err.message}` });
+      live.setRunSummary(null);
       if (live.runStatus === 'running' || live.runStatus === 'paused') live.setRunStatus('error');
     }
   } finally {

@@ -592,8 +592,9 @@ export function installTauriBridge(): void {
       onRun: (cb: (ev: any) => void) => addSchedulerListener('run', cb),
       runSource: (runId: string) => py('scheduler.runSource', { runId: String(runId ?? '') }, { timeoutMs: 30000 }),
       runLog: (runId: string, line: string) => py('scheduler.runLog', { runId: String(runId ?? ''), line: String(line ?? '') }, { timeoutMs: 30000 }),
-      runFinished: (runId: string, success: boolean, message?: string) => py('scheduler.runFinished', {
+      runFinished: (runId: string, success: boolean, message?: string, details?: { outcome?: string; failedSteps?: any[] }) => py('scheduler.runFinished', {
         runId: String(runId ?? ''), success: !!success, message: message || '',
+        outcome: details?.outcome || '', failedSteps: details?.failedSteps || [],
       }, { timeoutMs: 30000 }),
     },
     // 机器人运行器（导出的便携 EXE / --run-robot）：source/log/finished 由 Rust 壳读写 robot.log
@@ -616,9 +617,11 @@ export function installTauriBridge(): void {
         };
       },
       log: (line: string) => native('robot_log', { opts: { line: String(line ?? '') } }).catch(() => {}),
-      finished: async (ok: boolean, message?: string, cancelled?: boolean) => {
+      finished: async (ok: boolean, message?: string, cancelled?: boolean, partial?: boolean) => {
         try {
-          await native('robot_finished', { opts: { success: !!ok, message: String(message ?? ''), cancelled: !!cancelled } });
+          await native('robot_finished', { opts: {
+            success: !!ok, message: String(message ?? ''), cancelled: !!cancelled, partial: !!partial,
+          } });
         } catch { /* 运行器收尾失败不影响窗口状态 */ }
       },
     },

@@ -35,10 +35,11 @@ async function runOrder(nodes: Node[], edges: Edge[], opts: any = {}) {
   engine.load(nodes, edges, [], []);
   const order: string[] = [];
   let error: any = null;
+  let summary: any = null;
   try {
-    await engine.run({ onNodeStart: (id) => order.push(id), ...opts });
+    summary = await engine.run({ onNodeStart: (id) => order.push(id), ...opts });
   } catch (e: any) { error = e; }
-  return { order, error, logs: [] as string[] };
+  return { order, error, logs: [] as string[], summary };
 }
 
 async function main() {
@@ -775,6 +776,67 @@ async function main() {
       !loopSkip.error && loopSkip.order.length === 0 && marks(loopSkip.logs).length === 0
         && skipLogged(loopSkip.logs, 'loop'),
       `error=${loopSkip.error?.message || 'none'} order=${loopSkip.order.join(',')} marks=${marks(loopSkip.logs).join(',')} logs=${loopSkip.logs.join(' | ')}`);
+  }
+
+  // ─────────────────── 运行摘要：完成但有失败步骤 ───────────────────
+  console.log('\n[13] 运行摘要（失败步骤）');
+  {
+    registerExecutor('test.summaryQuickFail', async () => ({ success: false, error: '复制源文件失败' }));
+    registerExecutor('test.summaryOk', async () => ({ success: true, ok: true }));
+
+    const failNodes = [node('start', 'start'), node('bad', 'test.summaryQuickFail'), node('good', 'test.summaryOk')];
+    const failEdges = [edge('start', 'bad'), edge('bad', 'good')];
+    const r = await runOrder(failNodes, failEdges);
+    const failed = r.summary?.failedSteps?.[0];
+    check('默认继续执行：success:false 后仍跑后续步骤，并产出 partial 摘要',
+      !r.error && r.order.join() === 'start,bad,good' && r.summary?.outcome === 'partial'
+        && r.summary?.failedSteps?.length === 1 && failed?.nodeId === 'bad'
+        && failed?.error === '复制源文件失败' && failed?.count === 1,
+      JSON.stringify({ order: r.order, summary: r.summary, error: r.error?.message }));
+
+    const allOk = await runOrder([node('start', 'start'), node('good', 'test.summaryOk')], [edge('start', 'good')]);
+    check('全部成功：摘要 outcome=success 且无失败步骤',
+      !allOk.error && allOk.summary?.outcome === 'success' && allOk.summary?.failedSteps?.length === 0,
+      JSON.stringify(allOk.summary));
+
+    const handled = await runOrder([
+      node('start', 'start'), node('try', 'flow.try'),
+      node('boom', 'test.boom', { failOnError: true }), node('catch', 'test.summaryOk'), node('after', 'test.summaryOk'),
+    ], [edge('start', 'try'), edge('try', 'boom', 'try'), edge('try', 'catch', 'catch'), edge('try', 'after', 'done')]);
+    check('被异常分支处理的 failOnError 错误只留诊断，不算 partial',
+      !handled.error && handled.order.includes('boom') && handled.order.includes('catch')
+        && handled.summary?.outcome === 'success' && handled.summary?.failedSteps?.length === 0,
+      JSON.stringify({ order: handled.order, summary: handled.summary, error: handled.error?.message }));
+
+    let attempts = 0;
+    registerExecutor('test.summaryFlaky', async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('第一次失败');
+      return { success: true };
+    });
+    const retried = await runOrder([
+      node('start', 'start'), node('retry', 'flow.retry', { times: 1, interval: 0 }),
+      node('flaky', 'test.summaryFlaky'), node('after', 'test.summaryOk'),
+    ], [edge('start', 'retry'), edge('retry', 'flaky', 'try'), edge('retry', 'after', 'done')]);
+    check('重试后成功：不进入失败摘要',
+      !retried.error && retried.order.join() === 'start,retry,flaky,flaky,after' && attempts === 2
+        && retried.summary?.outcome === 'success' && retried.summary?.failedSteps?.length === 0,
+      JSON.stringify({ order: retried.order, attempts, summary: retried.summary, error: retried.error?.message }));
+
+    let loopCalls = 0;
+    registerExecutor('test.summaryLoopFail', async () => {
+      loopCalls += 1;
+      return { success: false, error: `第 ${loopCalls} 次失败` };
+    });
+    const loopFail = await runOrder([
+      node('start', 'start'), node('loop', 'flow.for', { count: '2' }),
+      node('body', 'test.summaryLoopFail'), node('after', 'test.summaryOk'),
+    ], [edge('start', 'loop'), edge('loop', 'body', 'loop'), edge('loop', 'after', 'done')]);
+    check('同一步在循环里失败多次：合并为一条并计数',
+      !loopFail.error && loopFail.summary?.outcome === 'partial'
+        && loopFail.summary?.failedSteps?.length === 1
+        && loopFail.summary.failedSteps[0].nodeId === 'body' && loopFail.summary.failedSteps[0].count === 2,
+      JSON.stringify(loopFail.summary));
   }
 }
 

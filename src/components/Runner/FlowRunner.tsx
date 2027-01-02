@@ -9,6 +9,8 @@ import React, { useEffect, useRef, useState } from 'react';
 import { Button, Tooltip } from 'antd';
 import { CloseOutlined, PauseCircleOutlined, PlayCircleOutlined } from '@ant-design/icons';
 import { WorkflowEngine } from '../../engines/execution-engine';
+import type { FailedStep, RunSummary } from '../../types';
+import { formatFailedStep, runSummaryMessage } from '../../utils/run-summary';
 
 interface RunnerSource {
   kind: 'robot' | 'schedule';
@@ -22,8 +24,9 @@ const FlowRunner: React.FC = () => {
   const [title, setTitle] = useState('流程');
   const [kind, setKind] = useState<'robot' | 'schedule' | null>(null);
   const [appVersion, setAppVersion] = useState('');
-  const [status, setStatus] = useState<'running' | 'success' | 'failed' | 'cancelled' | 'error'>('running');
+  const [status, setStatus] = useState<'running' | 'success' | 'partial' | 'failed' | 'cancelled' | 'error'>('running');
   const [logs, setLogs] = useState<string[]>([]);
+  const [failedSteps, setFailedSteps] = useState<FailedStep[]>([]);
   const engineRef = useRef<WorkflowEngine | null>(null);
   const startedRef = useRef(false);
   const finishedRef = useRef(false);
@@ -33,11 +36,11 @@ const FlowRunner: React.FC = () => {
     startedRef.current = true;
 
     // 终态只能上报一次：成功、失败、取消共用这里，最后一次收尾不会覆盖或重复通知宿主。
-    const finishOnce = async (api: any, ok: boolean, message: string, cancelled = false) => {
+    const finishOnce = async (api: any, ok: boolean, message: string, cancelled = false, partial = false) => {
       if (finishedRef.current) return;
       finishedRef.current = true;
       try {
-        await api?.finished?.(ok, message, cancelled);
+        await api?.finished?.(ok, message, cancelled, partial);
       } catch { /* 上报失败不改变窗口终态，也不能触发第二次终态上报 */ }
     };
 
@@ -65,8 +68,9 @@ const FlowRunner: React.FC = () => {
       engineRef.current = engine;
       engine.load(flow.nodes || [], flow.edges || [], flow.variables || [], flow.elements || []);
 
+      let summary: RunSummary | null = null;
       try {
-        await engine.run({
+        summary = await engine.run({
           onLog: (level, message) => {
             const line = `[${level}] ${message}`;
             setLogs((prev) => [...prev.slice(-400), line]);
@@ -81,9 +85,15 @@ const FlowRunner: React.FC = () => {
       }
 
       // engine.run() 遇 STOP_REQUESTED 会正常 resolve；此时不能按「运行成功」收尾。
-      if (engine.wasStopped()) {
+      if (engine.wasStopped() || summary?.outcome === 'stopped') {
         setStatus('cancelled');
         await finishOnce(api, false, '用户主动停止', true);
+        return;
+      }
+      if (summary && summary.failedSteps.length > 0) {
+        setStatus('partial');
+        setFailedSteps(summary.failedSteps);
+        await finishOnce(api, false, runSummaryMessage(summary), false, true);
         return;
       }
       setStatus('success');
@@ -97,13 +107,14 @@ const FlowRunner: React.FC = () => {
 
   const color = status === 'running' ? '#1677ff'
     : status === 'success' ? '#52c41a'
-      : status === 'cancelled' ? '#faad14'
+      : status === 'partial' || status === 'cancelled' ? '#faad14'
         : '#ff4d4f';
   const text = status === 'running' ? '运行中...'
     : status === 'success' ? '运行成功'
-      : status === 'cancelled' ? '运行已停止'
-        : status === 'failed' ? '运行失败'
-          : '运行器异常';
+      : status === 'partial' ? '完成但有失败'
+        : status === 'cancelled' ? '运行已停止'
+          : status === 'failed' ? '运行失败'
+            : '运行器异常';
 
   return (
     <div className="w-full h-full flex flex-col" style={{ background: 'var(--bg-panel)', color: 'var(--text-1)' }}>
@@ -123,6 +134,17 @@ const FlowRunner: React.FC = () => {
           </>
         )}
       </div>
+      {failedSteps.length > 0 && (
+        <div className="px-4 py-2" style={{
+          background: 'rgba(250,173,20,0.10)', borderBottom: '1px solid var(--border-strong)',
+          color: 'var(--warn-text)', fontSize: 12, lineHeight: 1.7,
+        }}>
+          <div style={{ fontWeight: 600 }}>完成但有 {failedSteps.length} 步失败：</div>
+          {failedSteps.map((step) => (
+            <div key={step.nodeId}>• {formatFailedStep(step, 240)}</div>
+          ))}
+        </div>
+      )}
       <div className="flex-1 overflow-y-auto p-3" style={{ fontFamily: 'monospace', fontSize: 12, lineHeight: 1.6 }}>
         {logs.length === 0 && status === 'running' && <span style={{ color: 'var(--text-4)' }}>正在加载流程...</span>}
         {logs.map((l, i) => (

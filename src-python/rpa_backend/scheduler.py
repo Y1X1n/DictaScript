@@ -30,6 +30,7 @@ HARD_TIMEOUT_SEC = 2 * 60 * 60
 DEFAULT_RETRY_INTERVAL_SECONDS = 30
 RUNTIME_MODE_ENV = "DICTASCRIPT_RUNTIME_MODE"
 FINISH_RECEIPT_MAX = 512
+SCHEDULER_OUTCOMES = frozenset({"success", "partial", "failed", "cancelled"})
 
 
 class SchedulerError(Exception):
@@ -101,13 +102,44 @@ def build_log_header(o: dict) -> str:
     ]) + "\n"
 
 
+def sanitize_failed_steps(raw: Any) -> list[dict]:
+    """把前端传入的失败步骤摘要裁剪成可安全落盘的小对象列表。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[dict] = []
+    for item in list(raw)[:100]:
+        if not isinstance(item, dict):
+            continue
+        label = str(item.get("label") or item.get("nodeId") or "未命名步骤").strip()[:200] or "未命名步骤"
+        error = str(item.get("error") or "").strip()[:500]
+        try:
+            count = max(1, min(1_000_000, int(item.get("count") or 1)))
+        except (TypeError, ValueError):
+            count = 1
+        out.append({
+            "nodeId": str(item.get("nodeId") or "")[:200],
+            "label": label,
+            "activityType": str(item.get("activityType") or "")[:200],
+            "error": error,
+            "count": count,
+        })
+    return out
+
+
 def build_log_footer(o: dict) -> str:
     seconds = max(0, round((o.get("durationMs") or 0) / 1000.0, 1))
+    outcome = str(o.get("outcome") or ("success" if o.get("success") else "failed"))
+    result_text = {
+        "success": "成功",
+        "partial": "完成但有失败步骤",
+        "failed": "失败",
+        "cancelled": "已取消",
+    }.get(outcome, "成功" if o.get("success") else "失败")
     lines = [
         "------------------------------------",
         f"结束: {local_time(o.get('endedAt', ''))}",
         f"耗时: {seconds} 秒",
-        f"结果: {'成功' if o.get('success') else '失败'}" + (f" | {o.get('message')}" if o.get("message") else ""),
+        f"结果: {result_text}" + (f" | {o.get('message')}" if o.get("message") else ""),
     ]
     if o.get("follow"):
         lines.append(f"后续: {o['follow']}")
@@ -582,9 +614,13 @@ class Scheduler:
         except Exception:
             pass
 
-    def _finalize(self, session: dict, success: bool, message: str, allow_retry: bool = True, now: Optional[float] = None) -> None:
+    def _finalize(self, session: dict, success: bool, message: str, allow_retry: bool = True,
+                  now: Optional[float] = None, outcome: Optional[str] = None,
+                  failed_steps: Optional[list] = None) -> None:
         ended_ts = now if now is not None else time.time()
         ended_iso = iso_now(ended_ts)
+        out = outcome if outcome in SCHEDULER_OUTCOMES else ("success" if success else "failed")
+        steps = failed_steps if isinstance(failed_steps, list) else []
         plan = plan_retry({
             "ok": success,
             "attempt": session["attempt"],
@@ -618,6 +654,8 @@ class Scheduler:
                     "durationMs": duration_ms,
                     "success": success,
                     "message": message,
+                    "outcome": out,
+                    "failedSteps": steps,
                     "follow": follow,
                 }))
         except Exception:
@@ -628,6 +666,8 @@ class Scheduler:
             "endedAt": ended_iso,
             "success": success,
             "message": message,
+            "outcome": out,
+            "failedSteps": steps,
             "attempt": session["attempt"],
             "totalAttempts": session["totalAttempts"],
         })
@@ -650,6 +690,8 @@ class Scheduler:
                 "at": ended_iso,
                 "success": bool(success),
                 "message": message,
+                "outcome": out,
+                "failedSteps": steps,
                 "attempt": session["attempt"],
                 "totalAttempts": session["totalAttempts"],
                 "durationMs": duration_ms,
@@ -669,9 +711,20 @@ class Scheduler:
             self.retry_due[session["taskId"]] = (ended_ts + plan["delayMs"] / 1000.0, plan["nextAttempt"], session["enabledAtStart"])
         if task is not None:
             tail = f"（{plan['reason']}）" if (not success and plan.get("reason")) else ""
-            self._emit("workflow-log", {"message": f"⏰ 定时任务「{task.get('name', '')}」运行{'成功' if success else '失败'}：{message}{tail}"})
+            result_word = {
+                "success": "成功",
+                "partial": "完成但有失败步骤",
+                "failed": "失败",
+                "cancelled": "已取消",
+            }.get(out, "成功" if success else "失败")
+            self._emit("workflow-log", {"message": f"⏰ 定时任务「{task.get('name', '')}」运行{result_word}：{message}{tail}"})
             if not success and self.notify_enabled:
-                title = f"⛔ 定时任务已停用：{task.get('name', '')}" if plan.get("autoDisable") else f"⚠️ 定时任务失败：{task.get('name', '')}"
+                if plan.get("autoDisable"):
+                    title = f"⛔ 定时任务已停用：{task.get('name', '')}"
+                elif out == "partial":
+                    title = f"⚠️ 定时任务完成但有失败步骤：{task.get('name', '')}"
+                else:
+                    title = f"⚠️ 定时任务失败：{task.get('name', '')}"
                 body = "\n".join(x for x in [plan.get("reason"), message] if x)[:300]
                 try:
                     from . import sysops
@@ -760,8 +813,14 @@ class Scheduler:
             return True
 
     @staticmethod
-    def _finish_receipt_digest(success: bool, message: str) -> str:
-        return hashlib.sha256((b"1\n" if success else b"0\n") + message.encode("utf-8")).hexdigest()
+    def _finish_receipt_digest(success: bool, message: str, outcome: str = "", failed_steps: Optional[list] = None) -> str:
+        payload = json.dumps({
+            "success": bool(success),
+            "message": message,
+            "outcome": outcome,
+            "failedSteps": failed_steps or [],
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
     def _remember_finish_receipt(self, run_id: str, digest: str) -> None:
         receipts = self._finish_receipts
@@ -771,10 +830,18 @@ class Scheduler:
         while len(receipts) > FINISH_RECEIPT_MAX:
             receipts.popitem(last=False)
 
-    def finish_run(self, run_id: str, success: bool, message: str = "", now: Optional[float] = None) -> dict:
-        ok = bool(success)
+    def finish_run(self, run_id: str, success: bool, message: str = "", now: Optional[float] = None,
+                   outcome: Optional[str] = None, failed_steps: Optional[list] = None) -> dict:
         msg = str(message or "")
-        digest = self._finish_receipt_digest(ok, msg)
+        raw_outcome = str(outcome or "").strip().lower()
+        if raw_outcome in SCHEDULER_OUTCOMES:
+            out = raw_outcome
+            ok = out == "success"
+        else:
+            ok = bool(success)
+            out = "success" if ok else "failed"
+        steps = sanitize_failed_steps(failed_steps) if out == "partial" else []
+        digest = self._finish_receipt_digest(ok, msg, out, steps)
         run_key = str(run_id)
         with self.lock:
             session = self.sessions.get(run_key)
@@ -786,7 +853,7 @@ class Scheduler:
                     self._finish_receipts.move_to_end(run_key)
                     return {"success": True}
                 return {"success": False, "error": "运行会话已按其他结果收尾，拒绝冲突回执"}
-            self._finalize(session, ok, msg, allow_retry=True, now=now)
+            self._finalize(session, ok, msg, allow_retry=True, now=now, outcome=out, failed_steps=steps)
             self._remember_finish_receipt(run_key, digest)
             return {"success": True}
 
