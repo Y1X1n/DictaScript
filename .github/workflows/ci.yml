@@ -42,7 +42,7 @@ jobs:
         run: node scripts/run-cli-check.mjs
 
       - name: Prepare frontendDist placeholder for Rust checks
-        run: node -e "require('fs').mkdirSync('dist', { recursive: true })"
+        run: node -e "require('fs').mkdirSync('dist')"
 
       - name: Rust library tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
@@ -79,7 +79,7 @@ jobs:
         run: node --test scripts/tests/macos-bundle.test.mjs scripts/tests/tauri-test.test.mjs
 
       - name: Prepare frontendDist placeholder for Rust checks
-        run: node -e "require('fs').mkdirSync('dist', { recursive: true })"
+        run: node -e "require('fs').mkdirSync('dist')"
 
       - name: Rust library tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
